@@ -7,7 +7,7 @@ use serde_json::json;
 
 #[test]
 fn readme_token_ids_with_real_tokenizer() {
-    let dir = std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| r"D:\models\Qwen4-35B-A3B-FP8".into());
+    let dir = std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8").into());
     let codec = match HfCodec::from_model_dir(&dir) {
         Ok(c) => c,
         Err(e) => {

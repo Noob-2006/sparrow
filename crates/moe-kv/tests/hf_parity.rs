@@ -5,7 +5,7 @@
 //! the production weight loader (`read_layer` over checkpoint tensor names) and compares
 //!   (a) the Rust CPU reference (`moe_kv::reference`) and (b) the CUDA engine
 //! against it. Hard-failing: a missing/broken Python environment is a failure, not a skip
-//! (set MOE_KV_PYTHON to the interpreter; default C:\dev\moe-engine\.venv\Scripts\python.exe).
+//! (set MOE_KV_PYTHON to the interpreter; default <repo>\.venv\Scripts\python.exe).
 mod common;
 use common::*;
 use half::bf16;
@@ -81,7 +81,7 @@ impl WeightSource for Bundle {
 }
 
 fn python() -> String {
-    std::env::var("MOE_KV_PYTHON").unwrap_or_else(|_| r"C:\dev\moe-engine\.venv\Scripts\python.exe".into())
+    std::env::var("MOE_KV_PYTHON").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../.venv/Scripts/python.exe").into())
 }
 
 /// Run the HF script (hard failure if Python / transformers is unavailable) and load the bundle.

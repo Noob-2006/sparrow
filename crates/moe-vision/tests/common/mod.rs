@@ -36,5 +36,5 @@ pub fn max_abs(a: &[f32], b: &[f32]) -> f32 {
 }
 
 pub fn model_dir() -> PathBuf {
-    std::env::var_os("MOE_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"D:\models\Qwen4-35B-A3B-FP8"))
+    std::env::var_os("MOE_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8")))
 }

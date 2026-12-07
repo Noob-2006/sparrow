@@ -8,8 +8,12 @@ fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+fn model_dir() -> PathBuf {
+    std::env::var_os("MOE_MODEL_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8")))
+}
+
 fn real_text_config() -> Option<moe_api::TextConfig> {
-    let p = PathBuf::from(r"D:\models\Qwen4-35B-A3B-FP8\config.json");
+    let p = model_dir().join("config.json");
     moe_api::ModelConfig::load(p).ok().map(|c| c.text_config)
 }
 
@@ -40,7 +44,7 @@ fn ngram_hasher_matches_checkpoint_buffers_and_reference() {
 }
 
 fn tokenizer() -> Option<QwenTokenizer> {
-    for d in [crate_dir().join("refsrc/hf"), PathBuf::from(r"D:\models\Qwen4-35B-A3B-FP8")] {
+    for d in [crate_dir().join("refsrc/hf"), model_dir()] {
         if let Ok(t) = QwenTokenizer::from_dir(&d) {
             return Some(t);
         }

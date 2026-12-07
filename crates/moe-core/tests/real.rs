@@ -6,11 +6,13 @@ use moe_core::gpu::{self, DenseFormat, DevLinear};
 use moe_core::SafeTensorsDir;
 use std::path::PathBuf;
 
-const DIR: &str = r"D:\models\Qwen4-35B-A3B-FP8";
+fn model_dir() -> String {
+    std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8").into())
+}
 
 #[test]
 fn real_layer0_expert0_fp8_gemv() {
-    let dir = PathBuf::from(DIR);
+    let dir = PathBuf::from(model_dir());
     let shards: Vec<PathBuf> = ["model-00011-of-00033.safetensors", "model-00012-of-00033.safetensors"].iter().map(|f| dir.join(f)).collect();
     if !shards.iter().all(|p| p.exists()) || !dir.join("config.json").exists() {
         eprintln!("real shards 11/12 not present; skipping");

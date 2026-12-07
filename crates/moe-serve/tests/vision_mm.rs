@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn model_dir() -> String {
-    std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| r"D:\models\Qwen4-35B-A3B-FP8".into())
+    std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8").into())
 }
 
 // ───────────────────────────── layout vs HF ─────────────────────────────

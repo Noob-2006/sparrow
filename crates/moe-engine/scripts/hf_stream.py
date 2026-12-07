@@ -7,7 +7,7 @@ everything else BF16), it runs over the whole token sequence (one prefill, no ca
 The PLE n-gram table (20 GB) is never materialized: a gather module reads only the needed rows.
 
 Usage:
-  python -I hf_stream.py --model D:\\models\\Qwen4-35B-A3B-FP8 --ids ids.json --out ref [--device cuda]
+  python -I hf_stream.py --model %MOE_MODEL_DIR% --ids ids.json --out ref [--device cuda]
          [--dtype bf16|f32] [--rows 64] [--sel-rows 1] [--layers 40]
 ids.json: {"ids": [...]} or a plain list. Writes <out>.bin (f32 logits of the last --rows positions),
 <out>.json (ids, rows, per-row top-5, indexer selections of the last --sel-rows rows per full-attn layer).
@@ -132,7 +132,7 @@ def load_layer(cfg, L, sh, dev, dtype):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default=r"D:\models\Qwen4-35B-A3B-FP8")
+    ap.add_argument("--model", default=os.environ.get("MOE_MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "models", "Qwen4-35B-A3B-FP8")))
     ap.add_argument("--ids", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="cpu")

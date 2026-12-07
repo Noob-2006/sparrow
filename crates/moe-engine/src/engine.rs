@@ -116,7 +116,7 @@ pub struct EngineOptions {
 impl Default for EngineOptions {
     fn default() -> Self {
         Self {
-            model_dir: std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| r"D:\models\Qwen4-35B-A3B-FP8".into()).into(),
+            model_dir: std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8").into()).into(),
             attn: AttnKind::Sparse,
             moe: MoeKind::Hybrid,
             ngram: NgramKind::Nvme,

@@ -12,7 +12,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("a")
     ap.add_argument("b")
-    ap.add_argument("--tok", default=r"D:\models\Qwen4-35B-A3B-FP8")
+    ap.add_argument("--tok", default=os.environ.get("MOE_MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "models", "Qwen4-35B-A3B-FP8")))
     ap.add_argument("--rows", type=int, default=0)
     x = ap.parse_args()
     ja = json.load(open(x.a + ".json"))

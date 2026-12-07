@@ -72,5 +72,5 @@ pub fn write_checkpoint(
 
 /// Directory for test files on the NVMe tier.
 pub fn fast_dir() -> std::path::PathBuf {
-    std::env::var("MOE_FAST_DIR").map(Into::into).unwrap_or_else(|_| r"C:\dev\moe-engine\fast".into())
+    std::env::var("MOE_FAST_DIR").map(Into::into).unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../fast").into())
 }

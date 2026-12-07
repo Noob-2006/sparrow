@@ -15,7 +15,7 @@ pub mod spec;
 pub mod store;
 
 pub fn fast_dir() -> String {
-    std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| r"C:\dev\moe-engine\fast".into())
+    std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../fast").into())
 }
 pub fn default_expert_pack() -> String {
     format!(r"{}\experts_fp8.bin", fast_dir())

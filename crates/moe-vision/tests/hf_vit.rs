@@ -1,5 +1,5 @@
 //! GPU vision tower vs HF Qwen4MoeVisionModel on CPU with the real weights (fixture vit.safetensors,
-//! scripts/hf_reference.py `vit`). Hard-failing; needs the checkpoint (MOE_MODEL_DIR or D:\models\...).
+//! scripts/hf_reference.py `vit`). Hard-failing; needs the checkpoint (MOE_MODEL_DIR or <repo>/models/Qwen4-35B-A3B-FP8).
 mod common;
 use common::*;
 use moe_api::{Stream, VisionEncoder, VisualInput};

@@ -107,7 +107,7 @@ def spec_summary(path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="/mnt/c/dev/tools/mobile/mc/coreml")
+    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "target", "coreml"))
     ap.add_argument("--layer", type=int, default=20)
     ap.add_argument("--seq", type=int, default=64)
     a = ap.parse_args()

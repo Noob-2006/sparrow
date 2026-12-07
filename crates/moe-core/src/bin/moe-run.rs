@@ -19,7 +19,7 @@ fn argmax(v: &[f32]) -> u32 {
 }
 
 fn main() -> Result<()> {
-    let mut model_dir = std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| r"D:\models\Qwen4-35B-A3B-FP8".into());
+    let mut model_dir = std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8").into());
     let mut tok_path: Option<String> = None;
     let mut raw = false;
     let mut max_new = 64usize;

@@ -123,7 +123,7 @@ impl Default for KvOptions {
             hot_blocks: 8192,
             warm_blocks: 16384,
             warm_chunk_blocks: 2048,
-            cold_dir: PathBuf::from(std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| r"C:\dev\moe-engine\fast".into())),
+            cold_dir: PathBuf::from(std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../fast").into())),
             chunk: 512,
             yarn_factor: None,
             promote_per_step: 64,

@@ -1,6 +1,6 @@
 //! Offline FP8 -> INT8 expert repack (one file on NVMe).
 //!
-//!   moe-repack --checkpoint D:\models\Qwen4-35B-A3B-FP8 [--hidden-layers 40] [--out C:\dev\moe-engine\fast\experts_int8.bin]
+//!   moe-repack --checkpoint <model dir> [--hidden-layers 40] [--out $MOE_FAST_DIR\experts_int8.bin]
 //!   moe-repack --synthetic 2,16,2048,512 [--seed 1] [--out ...]       (layers,experts,hidden,inter)
 //! Options: --batch N (experts repacked in parallel per write batch, default 64), --verify (reopen + compare 16 experts)
 //! The input can be any `ExpertStore`; the library entry point is `moe_cpu::repack_store_to_file`.
@@ -14,7 +14,7 @@ use std::io::Write;
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
-    let fast = std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| r"C:\dev\moe-engine\fast".into());
+    let fast = std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../fast").into());
     let out = get("--out").unwrap_or_else(|| format!(r"{fast}\experts_int8.bin"));
     let batch: usize = get("--batch").and_then(|v| v.parse().ok()).unwrap_or(64);
 

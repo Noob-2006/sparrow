@@ -1,7 +1,7 @@
 """GGUF Q6_K / Q5_K vs MLX affine quantization on real Qwen4-35B-A3B weights (agent MC).
 
 Sources of truth:
-  * the FP8 checkpoint (D:\\models\\Qwen4-35B-A3B-FP8): routed experts are FP8 E4M3 with 128x128 block scales,
+  * the FP8 checkpoint ($MOE_MODEL_DIR): routed experts are FP8 E4M3 with 128x128 block scales,
     dense weights are BF16 (exact source);
   * the real UD-Q6_K GGUF bytes of the same experts, fetched with an HTTP range request from Hugging Face
     (public file, no login), dequantized with gguf-py.
@@ -15,8 +15,8 @@ Run (WSL venv):  python -I quant_compare.py
 import json, os, struct, sys, urllib.request
 import numpy as np
 
-CKPT = os.environ.get("MOB_CKPT", "/mnt/d/models/Qwen4-35B-A3B-FP8")
-HDR = os.environ.get("MOB_GGUF_HEAD", "/mnt/c/dev/tools/mobile/mc/hdr/q6k_head.bin")
+CKPT = os.environ.get("MOB_CKPT") or os.environ.get("MOE_MODEL_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..", "models", "Qwen4-35B-A3B-FP8")
+HDR = os.environ.get("MOB_GGUF_HEAD", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "models", "headers", "q6k_head.bin"))
 CACHE = os.path.dirname(HDR)
 URL = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf"
 GGML = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 13: ("Q5_K", 256, 176), 14: ("Q6_K", 256, 210), 30: ("BF16", 1, 2)}

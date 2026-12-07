@@ -48,7 +48,7 @@ fn rel(a: &[f64], b: &[f64]) -> f64 {
 #[test]
 #[ignore]
 fn gpu_vs_cpu_vs_reference_real_experts() {
-    let dir = std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| r"D:\models\Qwen4-35B-A3B-FP8".into());
+    let dir = std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8").into());
     let st: Arc<dyn WeightSource> = Arc::new(SafeTensorsDir::open(&dir).unwrap());
     let store: Arc<dyn ExpertStore> = Arc::new(CheckpointExpertStore::new(st).unwrap());
     let lay = store.layout();

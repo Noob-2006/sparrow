@@ -10,7 +10,7 @@ use std::path::PathBuf;
 pub const LAYER: usize = 3;
 
 pub fn fast_dir(tag: &str) -> PathBuf {
-    let base = std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| r"C:\dev\moe-engine\fast".into());
+    let base = std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../fast").into());
     let d = PathBuf::from(base).join(format!("m5_test_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d

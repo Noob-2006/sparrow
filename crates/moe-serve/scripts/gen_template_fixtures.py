@@ -1,7 +1,7 @@
 """Generate tests/fixtures/qwen4_template.json from the reference Qwen4 chat encoder.
 
 Usage (project venv, isolated mode):
-    .venv\\Scripts\\python.exe -I crates\\moe-serve\\scripts\\gen_template_fixtures.py D:\\models\\Qwen4-35B-A3B-FP8\\encoding_qwen4.py
+    .venv\\Scripts\\python.exe -I crates\\moe-serve\\scripts\\gen_template_fixtures.py %MOE_MODEL_DIR%\\encoding_qwen4.py
 
 The encoder module is loaded by file path (no sys.path changes); only `encode()` (pure Python,
 no tokenizer needed) is used. Each case stores the non-empty segments as [text, allow_special].

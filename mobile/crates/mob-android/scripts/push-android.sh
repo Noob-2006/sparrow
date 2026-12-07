@@ -4,7 +4,8 @@
 #   scripts/push-android.sh cltest|iotest|qnn|mob [args...]   push + run via run.sh
 # Model files are NOT pushed by this script (16+ GB): adb push them once to $DEV/models (see NOTES.md).
 set -euo pipefail
-PKG="${MOB_PKG:-${CARGO_TARGET_DIR:-C:/dev/moe-engine/mobile/target/mb}/android-pkg}"
+MOB_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+PKG="${MOB_PKG:-${CARGO_TARGET_DIR:-$MOB_ROOT/target/mb}/android-pkg}"
 DEV="${MOB_DEV_DIR:-/data/local/tmp/mob}"
 adb shell mkdir -p "$DEV/bin" "$DEV/qnn" "$DEV/models"
 adb push "$PKG/bin/." "$DEV/bin/"

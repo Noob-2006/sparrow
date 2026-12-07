@@ -1,6 +1,6 @@
 //! engram-export: checkpoint n-gram table -> NVMe table file.
 //!
-//!   engram-export --model-dir D:\models\Qwen4-35B-A3B-FP8 --out C:\dev\moe-engine\fast\ngram.engram
+//!   engram-export --model-dir <model dir> --out $MOE_FAST_DIR\ngram.engram
 //!                 [--max-parts N] [--verify-samples K]
 //!
 //! Streams with a 16 MiB buffer. Hash parameters are derived from config.json and cross-checked against the

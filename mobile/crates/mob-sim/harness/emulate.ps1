@@ -3,7 +3,7 @@
 #
 #   powershell -ExecutionPolicy Bypass -File crates\mob-sim\harness\emulate.ps1 -Device s26u [-N 256] [-Prompt file] [-Ctx 4096]
 #
-# Takes the big-resource lock (C:\dev\moe-engine\.locks\big.lock) for the whole run and deletes it at the end.
+# Takes the big-resource lock (<repo>\.locks\big.lock) for the whole run and deletes it at the end.
 # Device numbers come from DEVICES.md (see data/devices.json); flash bandwidth is the effective large-read
 # bandwidth for expert-sized requests (S26U UFS 4.0 ~3.4 GB/s at 0.5-2 MB; MBA M5 512 GB ~6.3 GB/s).
 param(
@@ -12,12 +12,13 @@ param(
     [int]$Ctx = 4096,
     [string]$Prompt = "",
     [string]$Model = "",
-    [string]$Mob = "C:\dev\moe-engine\mobile\target\ma\release\mob.exe",
+    [string]$Mob = "",
     [switch]$NoBaseline
 )
 # Continue: under Windows PowerShell 5.1, "Stop" turns native stderr redirected with 2> into a terminating error (lead fix)
 $ErrorActionPreference = "Continue"
-$root = "C:\dev\moe-engine\mobile"
+$root = (Resolve-Path "$PSScriptRoot\..\..\..").Path   # mobile/
+if ($Mob -eq "") { $Mob = "$root\target\ma\release\mob.exe" }
 $sim = "$root\target\md\release\mob-sim.exe"
 $here = "$root\crates\mob-sim"
 switch ($Device) {
@@ -36,7 +37,7 @@ $ts = Get-Date -Format "yyyyMMdd-HHmmss"
 $tag = "$Device-$ts"
 
 # --- big lock
-$lock = "C:\dev\moe-engine\.locks\big.lock"
+$lock = Join-Path (Split-Path $root) ".locks\big.lock"
 New-Item -ItemType Directory -Force (Split-Path $lock) | Out-Null
 while ($true) {
     try {

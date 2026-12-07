@@ -1,6 +1,6 @@
 //! Unified-memory plan for the MacBook Air M5 16 GB, under the design rule "the SSD is home of all weights, the Engram
 //! table and cold KV; RAM holds only the working set". Byte counts come from the UD-Q6_K GGUF header (911 tensors,
-//! parsed by C:\dev\tools\mobile\mc\scripts\gguf_hdr.py from the first 24 MB of the file on Hugging Face).
+//! parsed by a GGUF header script from the first 24 MB of the file on Hugging Face).
 //!
 //! What is resident and why (no category is held twice):
 //! * dense weights: read by every token, so the pages stay hot; the GPU reads them through no-copy MTLBuffers over the

@@ -17,7 +17,7 @@ for b in mob mob-a mb-cltest mb-iotest mb-qnntest; do
 done
 cp "$ROOT/crates/mob-android/android/run.sh" "$PKG/run.sh"
 # QNN HTP runtime (QAIRT; redistribution is governed by the QAIRT licence -> for local device testing only)
-QNN_SDK_ROOT="${QNN_SDK_ROOT:-/c/dev/tools/mobile/mb/qairt/qairt/2.50.0.260828}"
+QNN_SDK_ROOT="${QNN_SDK_ROOT:?set QNN_SDK_ROOT to your QAIRT 2.50 SDK directory}"
 if [ "${1:-}" != "--no-qnn-libs" ] && [ -d "$QNN_SDK_ROOT/lib/aarch64-android" ]; then
   A="$QNN_SDK_ROOT/lib/aarch64-android"; H="$QNN_SDK_ROOT/lib/hexagon-v81/unsigned"
   cp "$A/libQnnHtp.so" "$A/libQnnHtpV81Stub.so" "$A/libQnnSystem.so" "$A/libQnnHtpPrepare.so" "$PKG/qnn/"

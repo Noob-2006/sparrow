@@ -11,3 +11,5 @@ mobile/models/
 *.incomplete
 *.seg[0-9]*
 *.pdb
+env.local.ps1
+/models/

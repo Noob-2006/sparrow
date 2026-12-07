@@ -28,7 +28,7 @@ from safetensors import safe_open  # noqa: E402
 from safetensors.torch import save_file  # noqa: E402
 
 DATA = HERE.parent / "tests" / "data"
-MODEL = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path(r"D:\models\Qwen4-35B-A3B-FP8")
+MODEL = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else pathlib.Path(__import__("os").environ.get("MOE_MODEL_DIR", str(pathlib.Path(__file__).resolve().parents[3] / "models" / "Qwen4-35B-A3B-FP8")))
 
 
 def load_module(name, path):

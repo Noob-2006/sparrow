@@ -31,7 +31,7 @@ fn stats(v: &mut [f64]) -> (f64, f64) {
 }
 
 fn main() -> Result<()> {
-    let mut model_dir = std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| r"D:\models\Qwen4-35B-A3B-FP8".into());
+    let mut model_dir = std::env::var("MOE_MODEL_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../models/Qwen4-35B-A3B-FP8").into());
     let mut repeat = 5usize;
     let mut cases: Vec<String> = ["448", "1024", "video16"].iter().map(|s| s.to_string()).collect();
     let mut it = std::env::args().skip(1);
