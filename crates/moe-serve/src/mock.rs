@@ -328,6 +328,30 @@ impl CausalLm for MockLm {
 }
 
 impl SpecLm for MockLm {
+    /// Round 3: a batched step costs one forward (+ per-token cost per row), like a weight-bandwidth-bound GPU.
+    fn forward_batch(&mut self, items: &[(SeqId, &[u32])], _logits: bool) -> Result<crate::spec::BatchStep> {
+        let cost = std::mem::take(&mut self.cost);
+        let mut out = crate::spec::BatchStep::default();
+        let mut row = 0;
+        let mut ntok = 0u32;
+        let r: Result<()> = (|| {
+            for &(seq, toks) in items {
+                let o = self.forward(seq, toks, true)?;
+                out.rows.push((row, o.n_out));
+                row += o.n_out;
+                ntok += toks.len() as u32;
+                out.logits.extend_from_slice(&o.logits);
+                out.hidden.push(None);
+            }
+            Ok(())
+        })();
+        self.cost = cost;
+        r?;
+        if !self.cost.forward.is_zero() || !self.cost.per_token.is_zero() {
+            spin(self.cost.forward + self.cost.per_token * ntok);
+        }
+        Ok(out)
+    }
     fn mtp_draft_chain(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(Vec<f32>, Option<Hidden>)> {
         if !self.chain_supported {
             return Ok((self.mtp_draft(seq, hidden, next_token)?, None));

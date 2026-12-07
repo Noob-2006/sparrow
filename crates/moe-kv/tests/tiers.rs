@@ -15,8 +15,7 @@ fn check_copies(e: &mut moe_kv::SparseAttention, seq: moe_api::SeqId, label: &st
     assert!(bad.is_empty(), "{label}: {} inconsistencies, e.g. {:?}", bad.len(), &bad[..bad.len().min(6)]);
 }
 
-#[test]
-fn tier_results_identical() {
+fn tier_results_identical_impl() {
     let dir = fast_dir("tiers");
     let _c = CleanDir(dir.clone());
     let hw = host_weights(21, &[LAYER], false, true);
@@ -26,7 +25,7 @@ fn tier_results_identical() {
     let s = Stream::new().unwrap();
 
     // A: everything in VRAM
-    let mut big = engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 256, warm_blocks: 256, cold_dir: dir.clone(), ..Default::default() });
+    let mut big = engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 256, warm_blocks: 256, cold_dir: dir.clone(), kv_format: kvf(), ..Default::default() });
     let sa = big.create_seq().unwrap();
     let pa = run(&mut big, sa, LAYER, &x[..n], 0, &s);
     let mut da = Vec::new();
@@ -39,7 +38,7 @@ fn tier_results_identical() {
     drop(big);
 
     // B: tiny VRAM + tiny RAM pools -> blocks spill to NVMe during prefill
-    let mut e = engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 32, warm_blocks: 80, warm_chunk_blocks: 80, cold_dir: dir.clone(), ..Default::default() });
+    let mut e = engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 32, warm_blocks: 80, warm_chunk_blocks: 80, cold_dir: dir.clone(), kv_format: kvf(), ..Default::default() });
     let sb = e.create_seq().unwrap();
     let pb = run(&mut e, sb, LAYER, &x[..n], 0, &s);
     println!("B after prefill tiers (hot, warm, cold) {:?} stats {:?}", e.tier_counts(sb, LAYER), e.stats);
@@ -97,12 +96,11 @@ fn tier_results_identical() {
     run_decode(&mut e, "E warm_up");
 }
 
-#[test]
-fn truncate_equals_fresh_prefill() {
+fn truncate_equals_fresh_prefill_impl() {
     let dir = fast_dir("trunc");
     let _c = CleanDir(dir.clone());
     let hw = host_weights(33, &[LAYER], false, true);
-    let mut e = engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 48, warm_blocks: 64, warm_chunk_blocks: 64, cold_dir: dir.clone(), ..Default::default() });
+    let mut e = engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 48, warm_blocks: 64, warm_chunk_blocks: 64, cold_dir: dir.clone(), kv_format: kvf(), ..Default::default() });
     let s = Stream::new().unwrap();
     let x = xs(9, 0, 5000);
     let y = xs(1234, 0, 6); // continuation tokens after truncation
@@ -130,12 +128,11 @@ fn truncate_equals_fresh_prefill() {
     }
 }
 
-#[test]
-fn prefix_persist_load() {
+fn prefix_persist_load_impl() {
     let dir = fast_dir("prefix");
     let _c = CleanDir(dir.clone());
     let hw = host_weights(44, &[LAYER, 7], false, true);
-    let mut e = engine(&hw, &[LAYER, 7], KvOptions { max_context: 1 << 16, hot_blocks: 64, warm_blocks: 64, warm_chunk_blocks: 64, cold_dir: dir.clone(), ..Default::default() });
+    let mut e = engine(&hw, &[LAYER, 7], KvOptions { max_context: 1 << 16, hot_blocks: 64, warm_blocks: 64, warm_chunk_blocks: 64, cold_dir: dir.clone(), kv_format: kvf(), ..Default::default() });
     let s = Stream::new().unwrap();
     let n = 4003;
     let x = xs(17, 0, n + 5);
@@ -204,7 +201,7 @@ fn fallback_select_independent_of_allocator_state() {
     let n = 2300;
     let x = xs(8, 0, n);
     let s = Stream::new().unwrap();
-    let opts = || KvOptions { max_context: 1 << 14, hot_blocks: 64, warm_blocks: 64, warm_chunk_blocks: 64, cold_dir: dir.clone(), ..Default::default() };
+    let opts = || KvOptions { max_context: 1 << 14, hot_blocks: 64, warm_blocks: 64, warm_chunk_blocks: 64, cold_dir: dir.clone(), kv_format: kvf(), ..Default::default() };
     let go = |e: &mut moe_kv::SparseAttention| -> (Vec<Vec<u32>>, Vec<Vec<i32>>) {
         let a = e.create_seq().unwrap();
         let mut outs = vec![bits(&run(e, a, LAYER, &x[..n], 0, &s))];
@@ -239,12 +236,11 @@ fn fallback_select_independent_of_allocator_state() {
 
 /// MRoPE prefixes: the rotary positions of group starts are persisted with the KV, so a loaded multimodal
 /// prefix continues bit-identically (also checks truncate inside an image and continuing with forward_mrope).
-#[test]
-fn mrope_prefix_persist_load() {
+fn mrope_prefix_persist_load_impl() {
     let dir = fast_dir("prefix_mrope");
     let _c = CleanDir(dir.clone());
     let hw = host_weights(45, &[LAYER], false, true);
-    let mut e = engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 64, warm_blocks: 64, warm_chunk_blocks: 64, cold_dir: dir.clone(), ..Default::default() });
+    let mut e = engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 64, warm_blocks: 64, warm_chunk_blocks: 64, cold_dir: dir.clone(), kv_format: kvf(), ..Default::default() });
     let s = Stream::new().unwrap();
     let n = 3003;
     let x = xs(19, 0, n + 5);
@@ -286,4 +282,133 @@ fn mrope_prefix_persist_load() {
     e.free_seq(a);
     drop(e);
     std::fs::remove_file(&path).unwrap();
+}
+
+// ---- round 3: every tier test for the FP8 format and for TurboQuant / mixed formats ----
+fn with_fmt(f: moe_kv::KvFormat, body: fn()) {
+    set_kvf(f);
+    body();
+}
+#[test]
+fn tier_results_identical() {
+    with_fmt(moe_kv::KvFormat::Fp8, tier_results_identical_impl);
+}
+#[test]
+fn tier_results_identical_tq4() {
+    with_fmt(moe_kv::KvFormat::Tq4, tier_results_identical_impl);
+}
+#[test]
+fn tier_results_identical_k5v4() {
+    with_fmt(moe_kv::KvFormat::K5V4, tier_results_identical_impl);
+}
+#[test]
+fn tier_results_identical_k4v3() {
+    with_fmt(moe_kv::KvFormat::K4V3, tier_results_identical_impl);
+}
+#[test]
+fn tier_results_identical_k8v4() {
+    with_fmt(moe_kv::KvFormat::K8V4, tier_results_identical_impl);
+}
+#[test]
+fn truncate_equals_fresh_prefill() {
+    with_fmt(moe_kv::KvFormat::Fp8, truncate_equals_fresh_prefill_impl);
+}
+#[test]
+fn truncate_equals_fresh_prefill_tq3() {
+    with_fmt(moe_kv::KvFormat::Tq3, truncate_equals_fresh_prefill_impl);
+}
+#[test]
+fn prefix_persist_load() {
+    with_fmt(moe_kv::KvFormat::Fp8, prefix_persist_load_impl);
+}
+#[test]
+fn prefix_persist_load_tq4() {
+    with_fmt(moe_kv::KvFormat::Tq4, prefix_persist_load_impl);
+}
+#[test]
+fn mrope_prefix_persist_load() {
+    with_fmt(moe_kv::KvFormat::Fp8, mrope_prefix_persist_load_impl);
+}
+#[test]
+fn mrope_prefix_persist_load_k8v4() {
+    with_fmt(moe_kv::KvFormat::K8V4, mrope_prefix_persist_load_impl);
+}
+
+// ---- round 3: multi-sequence decode (forward_multi) == per-sequence forward, with NVMe-only blocks ----
+fn upload_rows(x: &[Vec<half::bf16>], s: &Stream) -> moe_api::DeviceBuffer {
+    let flat: Vec<half::bf16> = x.iter().flatten().copied().collect();
+    let xb = moe_api::DeviceBuffer::new(flat.len() * 2).unwrap();
+    xb.upload(bytemuck::cast_slice(&flat), s).unwrap();
+    xb
+}
+
+fn download_rows(b: &moe_api::DeviceBuffer, t: usize, s: &Stream) -> Vec<f32> {
+    let mut o = vec![0u8; t * 2048 * 2];
+    b.download(&mut o, s).unwrap();
+    s.synchronize().unwrap();
+    bytemuck::cast_slice::<u8, half::bf16>(&o).iter().map(|v| v.to_f32()).collect()
+}
+
+fn forward_multi_impl() {
+    let dir = fast_dir("multi");
+    let _c = CleanDir(dir.clone());
+    let hw = host_weights(29, &[LAYER], false, true);
+    let s = Stream::new().unwrap();
+    let ns = [6000usize, 4100, 7000];
+    let steps = 5;
+    let tq = [1usize, 3, 1]; // tokens per step per sequence (3 = an MTP verify)
+    let xsq: Vec<_> = ns.iter().enumerate().map(|(i, &n)| xs(40 + i as u64, 0, n + steps * 3)).collect();
+    let mk = |quota: bool| engine(&hw, &[LAYER], KvOptions { max_context: 1 << 16, hot_blocks: 48, warm_blocks: 150, warm_chunk_blocks: 150, cold_dir: dir.clone(), kv_format: kvf(), promote_quota: quota, ..Default::default() });
+    let mut res: Vec<Vec<Vec<f32>>> = Vec::new();
+    let mut syncs = Vec::new();
+    for (multi, quota) in [(false, false), (true, false), (true, true)] {
+        let mut e = mk(quota);
+        let seqs: Vec<_> = (0..3).map(|_| e.create_seq().unwrap()).collect();
+        for i in 0..3 {
+            run(&mut e, seqs[i], LAYER, &xsq[i][..ns[i]], 0, &s);
+        }
+        let cold: usize = seqs.iter().map(|&q| e.cold_blocks(q)).sum();
+        assert!(cold > 0, "test needs NVMe-only blocks");
+        let s0 = e.stats.sync_selects;
+        let mut outs = vec![Vec::new(); 3];
+        let mut pos = ns.to_vec();
+        for _ in 0..steps {
+            let ins: Vec<_> = (0..3).map(|i| upload_rows(&xsq[i][pos[i]..pos[i] + tq[i]], &s)).collect();
+            let obs: Vec<_> = (0..3).map(|i| moe_api::DeviceBuffer::new(tq[i] * 2048 * 2).unwrap()).collect();
+            let hs: Vec<_> = (0..3).map(|i| moe_api::Hidden { ptr: ins[i].ptr(), n_tokens: tq[i], dim: 2048 }).collect();
+            if multi {
+                let items: Vec<_> = (0..3).map(|i| moe_api::AttnItem { seq: seqs[i], x: &hs[i], pos0: pos[i], out: obs[i].ptr() }).collect();
+                e.forward_multi(LAYER, &items, &s).unwrap();
+            } else {
+                for i in 0..3 {
+                    e.forward(seqs[i], LAYER, &hs[i], pos[i], obs[i].ptr(), &s).unwrap();
+                }
+            }
+            for i in 0..3 {
+                outs[i].extend(download_rows(&obs[i], tq[i], &s));
+                pos[i] += tq[i];
+            }
+        }
+        for &q in &seqs {
+            check_copies(&mut e, q, "multi");
+        }
+        syncs.push(e.stats.sync_selects - s0);
+        println!("multi={multi} quota={quota}: cold blocks before decode {cold}, decode sync_selects {}, stats {:?}", e.stats.sync_selects - s0, e.stats);
+        res.push(outs);
+    }
+    for i in 0..3 {
+        assert_eq!(bits(&res[0][i]), bits(&res[1][i]), "sequence {i}: forward_multi differs from per-sequence forward");
+        assert_eq!(bits(&res[0][i]), bits(&res[2][i]), "sequence {i}: promote_quota changes results");
+    }
+    // one sync per layer step for the batch; with these tiny pools a cold load of one item can push a later item's
+    // selected block to NVMe, which costs that item its own read-back (rare with a sized RAM tier)
+    assert!(syncs[1] < syncs[0], "forward_multi must sync less than per-sequence forward: {syncs:?}");
+}
+#[test]
+fn forward_multi_matches_forward() {
+    with_fmt(moe_kv::KvFormat::Fp8, forward_multi_impl);
+}
+#[test]
+fn forward_multi_matches_forward_tq4() {
+    with_fmt(moe_kv::KvFormat::Tq4, forward_multi_impl);
 }

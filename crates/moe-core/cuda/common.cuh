@@ -71,3 +71,15 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
 }
 
 static inline int cdiv(int a, int b) { return (a + b - 1) / b; }
+
+// Round 3 (multi-sequence decode): one entry per sequence of a batched step (device array, written once per
+// step, so CUDA graphs over a layer replay for any set of sequences with the same row layout).
+struct BatchSeq {
+    long long L;       // sequence length before this step = position of the sequence's first row
+    float* dn_state;   // DeltaNet state rings of the sequence (all linear layers)
+    float* conv_state; // conv state rings of the sequence (all linear layers)
+    int row0;          // first row of the sequence in the step's [T, ...] activations
+    int t;             // rows of the sequence
+    int keep;          // state snapshots to keep (rollback depth)
+    int zero;          // zero initial state (empty sequence)
+};

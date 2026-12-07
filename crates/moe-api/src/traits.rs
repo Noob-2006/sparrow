@@ -96,6 +96,14 @@ pub trait MoeLayer: Send {
 /// The full-attention (sparse attention + indexer) sub-block of a full-attention layer.
 /// M1 ships `DenseAttentionBaseline` (exact only while seq_len <= indexer_budget);
 /// M5 ships the tiered sparse implementation with YaRN.
+/// One sequence's rows for `FullAttention::forward_multi` (ADDED round 3, multi-sequence decode).
+pub struct AttnItem<'a> {
+    pub seq: SeqId,
+    pub x: &'a Hidden,
+    pub pos0: usize,
+    pub out: DevPtr,
+}
+
 pub trait FullAttention: Send {
     /// x: normalized layer input bf16 [T, hidden]; positions pos0..pos0+T of `seq`.
     /// out: bf16 [T, hidden] = attention output after o_proj (+output gate), before residual / hyper-connection.
@@ -118,6 +126,16 @@ pub trait FullAttention: Send {
             }
         }
         self.forward(seq, layer, x, pos0, out, stream)
+    }
+    /// Several sequences through one layer on one stream (ADDED round 3). Same results as calling `forward` for
+    /// each item in order (the default does exactly that); implementations may batch work across items, e.g.
+    /// moe-kv issues all selections first and synchronizes the stream at most once per layer. Items must name
+    /// distinct sequences.
+    fn forward_multi(&mut self, layer: usize, items: &[AttnItem], stream: &Stream) -> Result<()> {
+        for it in items {
+            self.forward(it.seq, layer, it.x, it.pos0, it.out, stream)?;
+        }
+        Ok(())
     }
 }
 

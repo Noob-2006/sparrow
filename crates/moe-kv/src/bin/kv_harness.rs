@@ -2,7 +2,7 @@
 //! loader, or real ones with --weights) driven with synthetic correlated hidden states.
 //!
 //!   kv_harness --layers 11 --ctx 32768,131072,524288,1048576 [--decode 32] [--synth] [--hot B] [--warm B]
-//!              [--idx fp8|q4|bf16] [--kv fp8|bf16|v4] [--chunk 512] [--persist FILE] [--load FILE]
+//!              [--idx fp8|q4|tq4|bf16] [--kv fp8|k8v4|k8v3|k5v4|tq4|k4v3|tq3] [--chunk 512] [--persist FILE] [--load FILE]
 //!              [--promote N (blocks/layer/step, 0=off)] [--no-chunk-select] [--no-mma-attn] [--seed S] [--drift D]
 //!
 //! Prefill: chunks of `--chunk` tokens through every layer (attention only), tok/s per checkpoint window.
@@ -130,7 +130,8 @@ fn main() -> Result<()> {
         warm_blocks: a.warm,
         warm_chunk_blocks: a.warm.clamp(1, 2048),
         chunk: a.chunk,
-        idx_fp8: a.idx != "bf16",
+        idx_fp8: a.idx == "fp8",
+        idx_tq4: a.idx == "tq4",
         idx_q4: a.idx == "q4",
         kv_format: a.kv.parse()?,
         promote_per_step: a.promote,

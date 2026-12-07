@@ -46,6 +46,10 @@ impl SamplingParams {
     pub fn is_greedy(&self) -> bool {
         self.temperature <= 1e-5 || self.top_k == 1
     }
+    /// Greedy without penalties: the sampled token is the plain argmax of the logits (a device argmax suffices).
+    pub fn argmax_only(&self) -> bool {
+        self.is_greedy() && !self.has_penalties()
+    }
     fn has_penalties(&self) -> bool {
         self.repetition_penalty != 1.0 || self.presence_penalty != 0.0 || self.frequency_penalty != 0.0
     }

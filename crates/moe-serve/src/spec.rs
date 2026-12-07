@@ -33,6 +33,57 @@ pub trait SpecLm: CausalLm {
     fn mtp_draft_chain(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(Vec<f32>, Option<Hidden>)> {
         Ok((self.mtp_draft(seq, hidden, next_token)?, None))
     }
+    /// Round 3 (continuous batching): most rows one `forward_batch` call takes (sum over its items).
+    /// Deepest rollback `truncate` supports right after a forward (speculation drafts at most this many tokens;
+    /// e.g. the engine's linear-attention state ring - 1).
+    fn max_rollback(&self) -> usize {
+        3
+    }
+    /// A sequence fresh from `new_seq` may already hold a cached prefix (the engine's `--adopt-prefix`): its
+    /// tokens. The caller then feeds only the rest of the prompt (from `forward` calls of any chunking).
+    fn take_prefix(&mut self, _seq: SeqId) -> Option<Vec<u32>> {
+        None
+    }
+    fn max_batch_rows(&self) -> usize {
+        8
+    }
+    /// Round 3: one decode step over several sequences (item = sequence + tokens to append). The default runs
+    /// the items one after the other through `forward` (correct, no speed-up); batching models override it.
+    /// `logits`: false = the caller only needs the argmax of every row (greedy, no penalties).
+    fn forward_batch(&mut self, items: &[(SeqId, &[u32])], logits: bool) -> Result<BatchStep> {
+        let _ = logits;
+        let mut out = BatchStep::default();
+        let mut row = 0;
+        for &(seq, toks) in items {
+            let o = self.forward(seq, toks, true)?;
+            out.rows.push((row, o.n_out));
+            row += o.n_out;
+            out.logits.extend_from_slice(&o.logits);
+            // the next item's forward invalidates this hidden pointer
+            out.hidden.push(None);
+        }
+        Ok(out)
+    }
+    /// Round 3: the MTP input hidden state of `seq`'s last position, valid until the sequence's next forward
+    /// (a per-sequence buffer, unlike `ForwardOut::last_hidden`, which the next forward of ANY sequence may
+    /// overwrite). None = not supported (the decoder then refreshes it with a plain step before drafting).
+    fn seq_hidden(&self, seq: SeqId) -> Option<Hidden> {
+        let _ = seq;
+        None
+    }
+}
+
+/// Result of `SpecLm::forward_batch`.
+#[derive(Default)]
+pub struct BatchStep {
+    /// (first row, rows) per item
+    pub rows: Vec<(usize, usize)>,
+    /// f32 logits [rows, vocab]; may be empty when only argmaxes were requested and `argmax` is filled
+    pub logits: Vec<f32>,
+    /// argmax per row (optional; empty = take it from `logits`)
+    pub argmax: Vec<u32>,
+    /// per item: the hidden state of its last row (stays valid until that sequence's next forward), if known
+    pub hidden: Vec<Option<Hidden>>,
 }
 
 /// Adapter giving any `CausalLm` the default (non-chained) `SpecLm` behaviour.
@@ -237,6 +288,8 @@ pub struct Generation {
     /// MRoPE delta of a multimodal prompt (`get_rope_index`): every later token at cache index i has
     /// rotary position i + rope_delta on all three axes. 0 for text-only prompts.
     pub rope_delta: i64,
+    /// `hidden` is still valid (false after a batched step or another sequence's forward)
+    hidden_fresh: bool,
 }
 
 fn hidden_row(h: &Hidden, row: usize) -> Hidden {
@@ -308,9 +361,77 @@ impl Generation {
         let mut stats = SpecStats { forwards: 1, emitted: 1, ..Default::default() };
         stats.steps = 0;
         Ok((
-            Self { seq, sampler, cfg, kctl: AdaptiveK::default(), stats, pen, pending: t, hidden, vocab, n: prompt.len(), hinter, max_seq_len, rope_delta },
+            Self { seq, sampler, cfg, kctl: AdaptiveK::default(), stats, pen, pending: t, hidden, vocab, n: prompt.len(), hinter, max_seq_len, rope_delta, hidden_fresh: true },
             t,
         ))
+    }
+
+    /// Build a generation on a sequence whose prompt (`prompt`, already appended) was run by the caller, e.g.
+    /// prefilled in chunks interleaved with other sequences' decode steps; `last` = the forward of the last
+    /// prompt chunk (its last row's logits produce the first token). Returns (generation, first token).
+    pub fn from_prefilled(lm: &mut dyn SpecLm, seq: SeqId, prompt: &[u32], last: &ForwardOut, params: SamplingParams, cfg: SpecConfig, hinter: Option<Box<dyn DraftHinter>>) -> Result<(Self, u32)> {
+        if cfg.enabled && !(1..=3).contains(&cfg.max_k) {
+            bail!("speculation max_k must be 1..=3");
+        }
+        let vocab = last.logits.len() / last.n_out.max(1);
+        let mut pen = PenaltyState::new(&params, prompt);
+        let mut sampler = Sampler::new(params);
+        let t = sampler.sample(&last.logits[(last.n_out - 1) * vocab..], &pen);
+        pen.push(t);
+        let hidden = hidden_row(&last.last_hidden, last.n_out - 1);
+        let max_seq_len = lm.config().max_position_embeddings;
+        let stats = SpecStats { forwards: 1, emitted: 1, ..Default::default() };
+        Ok((Self { seq, sampler, cfg, kctl: AdaptiveK::default(), stats, pen, pending: t, hidden, vocab, n: prompt.len(), hinter, max_seq_len, rope_delta: 0, hidden_fresh: true }, t))
+    }
+
+    /// The last emitted token, not forwarded yet (the input of the next step).
+    pub fn pending(&self) -> u32 {
+        self.pending
+    }
+
+    /// Another sequence's forward may have overwritten the memory `hidden` points to.
+    pub fn invalidate_hidden(&mut self) {
+        self.hidden_fresh = false;
+    }
+
+    /// Would `step(budget)` speculate?
+    pub fn wants_spec(&self, budget: usize) -> bool {
+        let room = self.max_seq_len.saturating_sub(self.n + 1);
+        self.cfg.enabled && budget.saturating_sub(1).min(room).min(3) > 0
+    }
+
+    /// The greedy token is the plain argmax of the logits (no penalties): a batched step may skip the logits.
+    pub fn argmax_only(&self) -> bool {
+        self.sampler.params.argmax_only()
+    }
+
+    /// Finish a plain (non-speculative) step whose forward of `pending()` ran inside a batched step: sample from
+    /// the row's logits (or take its argmax when `argmax_only`). Returns the new token.
+    pub fn apply_batch_row(&mut self, logits: Option<&[f32]>, argmax: Option<u32>, hidden: Option<Hidden>) -> Result<u32> {
+        let t = match (logits, argmax) {
+            (_, Some(a)) if self.argmax_only() => a,
+            (Some(l), _) => {
+                if l.len() != self.vocab {
+                    bail!("batched step returned {} logits, vocab is {}", l.len(), self.vocab);
+                }
+                self.sampler.sample(l, &self.pen)
+            }
+            _ => bail!("batched step returned neither logits nor an argmax for a sampled sequence"),
+        };
+        self.stats.steps += 1;
+        self.stats.forwards += 1;
+        self.n += 1;
+        self.pen.push(t);
+        self.pending = t;
+        match hidden {
+            Some(h) => {
+                self.hidden = h;
+                self.hidden_fresh = true;
+            }
+            None => self.hidden_fresh = false,
+        }
+        self.stats.emitted += 1;
+        Ok(t)
     }
 
     pub fn finish(self, lm: &mut dyn SpecLm) -> SpecStats {
@@ -323,9 +444,19 @@ impl Generation {
     pub fn step(&mut self, lm: &mut dyn SpecLm, budget: usize) -> Result<Vec<u32>> {
         self.stats.steps += 1;
         let room = self.max_seq_len.saturating_sub(self.n + 1);
-        let max_k = budget.saturating_sub(1).min(room).min(3);
+        let max_k = budget.saturating_sub(1).min(room).min(3).min(lm.max_rollback());
         if !self.cfg.enabled || max_k == 0 {
             return self.plain_step(lm);
+        }
+        if !self.hidden_fresh {
+            match lm.seq_hidden(self.seq) {
+                Some(h) => {
+                    self.hidden = h;
+                    self.hidden_fresh = true;
+                }
+                // refresh the hidden state with a plain step, speculate from the next one
+                None => return self.plain_step(lm),
+            }
         }
         let k = self.kctl.choose(&self.cfg, max_k);
         self.spec_step(lm, k)
@@ -348,6 +479,7 @@ impl Generation {
         self.pen.push(t);
         self.pending = t;
         self.hidden = hidden_row(&out.last_hidden, 0);
+        self.hidden_fresh = true;
         self.stats.emitted += 1;
         Ok(vec![t])
     }
@@ -433,6 +565,7 @@ impl Generation {
         }
         self.n = keep;
         self.hidden = hidden_row(&out.last_hidden, accepted);
+        self.hidden_fresh = true;
         self.pending = *emitted.last().unwrap();
         self.kctl.update(k, accepted);
         self.stats.spec_steps += 1;

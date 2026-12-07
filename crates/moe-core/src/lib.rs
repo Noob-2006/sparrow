@@ -24,7 +24,7 @@ pub mod tokenizer;
 pub use attention::DenseAttentionBaseline;
 pub use experts::CheckpointExpertStore;
 pub use gpu::DenseFormat;
-pub use model::{ModelOptions, Qwen4Model};
+pub use model::{BatchItem, BatchOut, BatchOutMode, MAX_BATCH_ROWS, ModelOptions, Qwen4Model};
 pub use moe::{CudaExpertKernels, NaiveMoeLayer};
 pub use ngram::{MmapNgramStore, NgramHasher};
 pub use st::SafeTensorsDir;

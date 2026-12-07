@@ -232,7 +232,7 @@ struct Server {
 fn start(lm: Box<dyn SpecLm>, codec: ByteCodec, vision: Option<VisionSetup>) -> Server {
     let eos = vec![codec.token_id("<|im_end|>").unwrap()];
     let codec: Arc<dyn TextCodec> = Arc::new(codec);
-    let cfg = EngineConfig { spec: SpecConfig { adaptive: false, ..Default::default() }, max_queue: 8, default_max_tokens: 64, hinter: None };
+    let cfg = EngineConfig { spec: SpecConfig { adaptive: false, ..Default::default() }, max_queue: 8, default_max_tokens: 64, hinter: None, ..Default::default() };
     let engine = EngineHandle::start_with_vision(lm, codec, cfg, Arc::new(Metrics::default()), vision);
     let scfg = ServerConfig {
         model_name: "mock".into(),

@@ -435,6 +435,27 @@ impl FullAttention for SplitAttention {
         p.seconds += t.elapsed().as_secs_f64();
         Ok(())
     }
+    /// Several sequences, one layer (round 3 batched decode): one call into the main or MTP instance with the
+    /// inner sequence ids (moe-kv selects for all, then synchronizes at most once per layer).
+    fn forward_multi(&mut self, layer: usize, items: &[moe_api::AttnItem], stream: &Stream) -> Result<()> {
+        let t = Instant::now();
+        let mtp = self.mtp.is_some() && layer == self.mtp_layer;
+        let mut inner = Vec::with_capacity(items.len());
+        for it in items {
+            let (m, q) = self.ids(it.seq)?;
+            let s = if mtp { q.ok_or_else(|| anyhow::anyhow!("no MTP attention sequence for {}", it.seq))? } else { m };
+            inner.push(moe_api::AttnItem { seq: s, x: it.x, pos0: it.pos0, out: it.out });
+        }
+        if mtp {
+            self.mtp.as_mut().unwrap().a().forward_multi(layer, &inner, stream)?;
+        } else {
+            self.main.a().forward_multi(layer, &inner, stream)?;
+        }
+        let mut p = self.probe.lock();
+        p.calls += items.len() as u64;
+        p.seconds += t.elapsed().as_secs_f64();
+        Ok(())
+    }
     fn forward_mrope(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, rope_pos: &[[i64; 3]], out: DevPtr, stream: &Stream) -> Result<()> {
         let t = Instant::now();
         let (m, q) = self.ids(seq)?;
@@ -500,6 +521,9 @@ impl FullAttention for SharedAttn {
     }
     fn forward_mrope(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, rope_pos: &[[i64; 3]], out: DevPtr, stream: &Stream) -> Result<()> {
         self.0.lock().forward_mrope(seq, layer, x, pos0, rope_pos, out, stream)
+    }
+    fn forward_multi(&mut self, layer: usize, items: &[moe_api::AttnItem], stream: &Stream) -> Result<()> {
+        self.0.lock().forward_multi(layer, items, stream)
     }
     fn create_seq(&mut self) -> Result<SeqId> {
         self.0.lock().create_seq()

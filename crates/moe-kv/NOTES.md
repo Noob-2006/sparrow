@@ -391,3 +391,238 @@ At 1M, everything fits in RAM (14.3 GB), and the VRAM context is 0.92 GB with 81
   half the range.
 * Diagnostics: `sync_at` / `sync_stats_report()` count host syncs by (original) source line;
   `MOE_KV_SYNC_STATS=1` makes the moe CLI print them.
+
+## Round 3: TurboQuant KV (agent Q, 2026-12-07)
+
+### What and why
+* **Research summary.** I looked at TurboQuant / PolarQuant and the community ports:
+  * TurboQuant+ (llama.cpp) and the AMD/vLLM 4-bit paths all drop the QJL residual ("QJL hurts, PolarQuant works").
+  * K is more sensitive than V.
+  * A random rotation makes every coordinate approximately N(0, |x|²/D), so one scalar Lloyd-Max codebook plus one norm per vector is near-optimal.
+* **Offline study on real K/V.** Script: `scratchpad tq_study.py`. Data: FP8 blocks of the 128K prefix, layers 0/4/9, both kv heads.
+
+  | format | per-vector rel-L2 |
+  |---|---|
+  | FP8 | 0.026 |
+  | naive int4 g32 | 0.10–0.11 |
+  | tq4 | 0.0965 (Lloyd-Max bound 0.0975) |
+  | tq4 without rotation, V | 0.147 |
+  | tq5 | 0.050 |
+  | tq3 | 0.187 |
+
+  * Rotation is essential.
+  * Gain choice for peaked attention, K-only output error: proj gain (`<y,ŷ>=|y|²`) 0.047, least-squares 0.053, raw norm 0.087.
+  * QJL: tq3 K + 1-bit QJL residual gives 0.147, worse than tq4 at 0.047, so **no QJL** (it adds variance to every logit, and softmax magnifies that).
+* **Format** (`src/tq.rs`, `cuda/kv.cu` "TurboQuant" section). Per 256-dim head vector:
+  * Rotation: sign flips (hash-seeded, `SALT_KV`) followed by an unnormalised Walsh-Hadamard transform inside a warp (8 values per lane: in-thread stages, then xor-shuffles).
+  * Codes: the nearest centroid of a bf16-exact N(0,1) Lloyd-Max codebook (3/4/5 bit).
+  * Scale: one f32 gain G = (|y|²/<y,c>)/√D, stored in the old FP8 scale slot.
+  * Rotated-domain attention:
+    * The query is rotated once in the post kernel (bf16).
+    * The tile loaders turn codes into bf16 centroids in shared memory, which is exact. The per-token gain multiplies the logit (K) and P (V), exactly like the FP8 scale.
+    * The V accumulator is un-rotated once per head in the epilogue.
+  * There is no un-rotation of K anywhere.
+  * The encoder is bit-identical between CUDA and `tq::encode` (same op order, `_rn` ops), so tests compare codes and gains bit-exactly.
+* **Formats** (`KvOptions::kv_format`, CLI `--kv-dtype`). Block = 64 tokens × 2 kv heads; the RAM tier and NVMe store the same hot block.
+
+  | name | K/V bits | B/token/layer | hot block B | vs FP8 |
+  |---|---|---|---|---|
+  | fp8 (default) | 8/8 | 1040 | 66,560 | 1.00 |
+  | k8v4 | 8/4 | 784 | 50,176 | 0.75 |
+  | k8v3 | 8/3 | 720 | 46,080 | 0.69 |
+  | k5v4 | 5/4 | 592 | 37,888 | 0.57 |
+  | tq4 | 4/4 | 528 | 33,792 | 0.51 |
+  | k4v3 | 4/3 | 464 | 29,696 | 0.45 |
+  | tq3 | 3/3 | 400 | 25,600 | 0.38 |
+
+  * Raw indexer keys (RAW_BYTES) are unchanged: they live in prefix/NVMe files only.
+  * Prefix files record `kv_format` and `idx_tq4`. Loading with another format is rejected with a message.
+* **Indexer keys:** `KvOptions::idx_tq4` (CLI `--kv-idx-tq4 on`).
+  * Each compressed 128-dim key is stored rotated as 4-bit codes plus an f32 gain: 68 B/group, vs 132 for FP8 and 256 for bf16.
+  * The query is rotated in the post kernel (bf16-rounded, so the tensor-core chunk scan and the scalar scan see the same values; chunk select is bit-identical to sequential).
+  * `idx_copy_tq4` (`--kv-idx-tq4 scan`) uses a tq4 scan copy instead of the FP8 copy for `idx_rerank` / `idx_shadow`. The selector format code is 5 = tq4 scan + bf16 rerank. `moe_kv_idx16_to_tq4` is bit-identical to the compress path.
+
+### Quality
+**HF parity at 8K.** `hf_parity kv_compression_accuracy` (ignored test). Real HF module code with random weights; 34 rows; HF's own selection; output rel-L2 vs HF-bf16, worst / mean. The Rust reference emulates each format exactly as the engine stores it. The engine equals that reference to 2–4e-3 (tests below).
+
+| K/V | B/token/layer | worst / mean |
+|---|---|---|
+| bf16 (HF) | 2048 | 5.4e-3 / 5.0e-3 |
+| fp8 | 1040 | 3.55e-2 / 3.32e-2 |
+| k8v4 | 784 | 9.41e-2 / 8.73e-2 |
+| k8v3 | 720 | 1.74e-1 / 1.64e-1 |
+| k5v4 | 592 | 1.03e-1 / 9.49e-2 |
+| tq4 | 528 | 1.30e-1 / 1.20e-1 |
+| k4v3 | 464 | 1.98e-1 / 1.84e-1 |
+| tq3 | 400 | 2.59e-1 / 2.34e-1 |
+| (old study) int4 g32 K+V | 576 | 1.32e-1 / 1.24e-1 |
+
+| indexer keys | B/group | selection = HF (mean / worst row) |
+|---|---|---|
+| bf16 | 256 | 100% / 100% |
+| FP8 | 132 | 98.9% / 98.2% |
+| q4 g32 | 84 | 95.7% / 93.6% |
+| tq4 | 68 | 95.8% / 93.6% |
+
+* **The target "4-bit ≤ FP8's 3.3e-2" is not met, and cannot be met** by any 4-bit-per-coordinate scheme on this metric. With Gaussian random weights, the output error tracks the per-vector V error. The rate-distortion floor at 4 bits is 2^-4 = 0.0625 rel-L2, and Lloyd-Max sits at 0.0975. FP8 (E4M3, effectively 3 mantissa bits plus a per-element exponent) is ~0.026.
+* With random weights, tq4 is not better than int4 g32. The rotation pays off on real K/V with outlier channels; on real FP8 K/V the per-vector errors were 0.0965 vs 0.10–0.11.
+
+**Real model, `moe compare`.** Baseline = FP8-KV engine. 32 teacher-forced tokens + prefill row; MTP off; KL in nats. "Noise" is FP8 vs FP8 (a second run, forced), which gives the run-to-run floor from GPU atomics order.
+
+| prompt | noise: argmax, KL mean / worst | tq4 | k8v4 | k5v4 | tq3 | tq4 + tq4 idx | fp8 + tq4 idx |
+|---|---|---|---|---|---|---|---|
+| sky (27 tok) | 32/33, 0.0039 / 0.037 | 32/33, 0.0033 / 0.028 | 33/33, 0.0048 / 0.052 | 32/33, 0.0036 / 0.035 | 32/33, 0.0036 / 0.039 | 32/33, 0.0055 / 0.044 | 32/33, 0.0037 / 0.027 |
+| fib (39 tok) | 33/33, 0.0006 / 0.014 | 33/33, 0.0021 / 0.026 | 33/33, 0.0024 / 0.024 | 32/33, 0.0044 / 0.050 | 33/33, 0.0102 / 0.112 | 32/33, 0.0030 / 0.026 | 33/33, 0.0006 / 0.014 |
+| needle 8K | 33/33, 0.0014 / 0.012 | 33/33, 0.0093 / 0.102 | 33/33, 0.0073 / 0.071 | 33/33, 0.0102 / 0.099 | 32/33, 0.0196 / 0.229 | 33/33, 0.0037 / 0.019 | 33/33, 0.0051 / 0.058 |
+| needle 32K | 33/33, 0.0018 / 0.018 | 32/33, 0.0071 / 0.052 | 31/33, 0.0119 / 0.107 | 32/33, 0.0125 / 0.110 | 32/33, 0.0159 / 0.136 | 31/33, 0.0192 / 0.311 | 32/33, 0.0198 / 0.173 |
+
+* Short prompts (< 2K tokens, dense attention over all tokens): every format is at the noise floor.
+* At 8K–32K:
+  * tq4 costs 0.007–0.009 nats/token mean KL vs FP8, about 4–5x the run-to-run floor and below the cost of FP8 indexer keys (0.05–0.09, Round 2d).
+  * k8v4 and k5v4 are not measurably better than tq4.
+  * tq3 is ~2x tq4.
+* The tq4 indexer keys at 32K (0.019 / 0.31) cost about as much as the whole KV change. They are a selection change, like FP8 keys.
+* For context: FP8 vs BF16 dense weights in the M1 table is 0.047 nats.
+
+### Memory
+`yarn_memory kv_format_memory_table` prints these. 11 layers (10 main + MTP), one sequence.
+
+| format | full-context K/V, 128K / 1M / 4M | 6144+614-block hot pool | tokens/layer in a 400 MB hot pool |
+|---|---|---|---|
+| fp8 | 1.50 / 12.0 / 48.0 GB | 429 MB | 36.7K |
+| k8v4 | 1.13 / 9.04 / 36.2 GB | 323 MB (−106) | 48.6K |
+| k5v4 | 0.85 / 6.83 / 27.3 GB | 244 MB (−185) | 64.4K |
+| tq4 | 0.76 / 6.09 / 24.4 GB | 218 MB (−211) | 72.2K |
+| tq3 | 0.58 / 4.61 / 18.5 GB | 165 MB (−264) | 95.3K |
+
+* The full context K/V sits in the pinned RAM tier (or NVMe), so **RAM per token halves with tq4**:
+  * 1M fits in 6.1 GB instead of 12 GB, which leaves ~6 GB of the 64 GB box free.
+  * 4M needs 24.4 GB instead of 48 GB, so most of it is RAM-resident instead of NVMe.
+* **Indexer keys** are the biggest VRAM item at long context:
+
+  | context | bf16 + FP8 rerank copy (default) | tq4 indexer keys |
+  |---|---|---|
+  | 1M | 1067 MB | 187 MB |
+  | 4M | 1452 MB (FP8 keys) | 748 MB |
+
+* **VRAM freed**, one sequence, default hot pool (6144 main + 614 MTP blocks):
+  * tq4 KV frees **211 MB**.
+  * tq4 KV + tq4 indexer keys frees 211 + 880 = **1.09 GB at 1M** and 211 + 110 = 0.32 GB at 128K.
+* Expert cache trade: `memory::hot_blocks_for_budget(11, 1, &opts, budget)` divides by `kv_format.hot_bytes()`. The same 2.5 GiB context budget buys:
+
+  | context | fp8 | tq4 | tq4 + tq4 indexer keys |
+  |---|---|---|---|
+  | 128K | 36,264 hot blocks | 72,423 | 75,837 |
+  | 1M | 21,394 | 43,133 | 70,440 |
+
+  Equivalently, keep the hot-block count and give the freed bytes to the expert cache (`vram_cache_gb`): ~0.2 GB with tq4 KV alone, ~1.1 GB at 1M with tq4 indexer keys too.
+
+### Multi-sequence decode (lead's 262K-concurrency requirement)
+* **`FullAttention::forward_multi(layer, &[AttnItem{seq, x, pos0, out}], stream)`.** This is a new moe-api default method that loops over `forward`.
+* **`SparseAttention` override** (`forward_multi_impl`):
+  1. It runs every item's projections and selection first. Each item has its own q/gate/sel buffers (`MultiSlot`, swapped into `ws`, no copies).
+  2. It then syncs the stream **at most once per layer**, reading back the selections of the items whose (seq, layer) has NVMe-only blocks.
+  3. It then runs cold loads, attention and o_proj per item.
+* `forward_chunk` is split into `chunk_pre` and `chunk_post` without behaviour change.
+* Items with T > 8, MRoPE state or duplicate sequences take the per-item path.
+* `chunk_post` re-checks `n_cold`, so a block pushed to NVMe by another item's write-back is still loaded. That costs one extra read-back.
+* Test `tiers forward_multi_matches_forward[_tq4]`: 3 sequences, T = 1/3/1, tiny pools with NVMe spills. Outputs are bit-identical to per-item `forward`, and decode `sync_selects` drops from 15 to 8.
+* **The remaining sync condition is "some (seq, layer) has NVMe-only blocks".** There is no exact way to skip it: the indexer may pick any visible group, and the count of cold blocks in a selection can only be read after the select. The robust fix is sizing: a warm tier that holds all B sequences means no cold blocks and no syncs.
+* **Per sequence at 262K** (11 layers, full capacity). VRAM is indexer keys + tables/ring/selection; the hot pool is shared. RAM is the whole K/V in the warm tier.
+
+  | config | VRAM/seq | RAM/seq |
+  |---|---|---|
+  | fp8 KV, bf16 idx + FP8 rerank copy (default ≤1M) | 278 MB | 3.00 GB |
+  | fp8 KV, bf16 idx, no rerank | 187 MB | 3.00 GB |
+  | fp8 KV, FP8 idx | 102 MB | 3.00 GB |
+  | fp8 KV, bf16 idx + tq4 rerank copy | 234 MB | 3.00 GB |
+  | tq4 KV, bf16 idx + FP8 rerank copy | 278 MB | 1.52 GB |
+  | tq4 KV, tq4 idx | 58 MB | 1.52 GB |
+
+  With ~12 GB of free RAM that is ~4 sequences at 262K with fp8 and ~7–8 with tq4.
+
+### Real model: needle, quality at 262K, speed
+Single sequence; prefixes made natively in each format (`fast\q3_p128k_*`, `q3_p262k_*`, `q3_p1m_tq4`); `--ignore-eos` 64-token decode from a loaded prefix; two repeats per row ("a / b"). Same binary and same session.
+
+**Needle.** FOUND in every run:
+* 4K, 128K, 262K and 1M (fp8 and tq4).
+* tq4 + tq4 indexer keys at 128K and 262K.
+* moe compare 8K/32K baselines.
+
+**moe compare at 262K** (vs the fp8 prefix + fp8 engine, 32 forced tokens):
+
+| | argmax | rel-L2 mean / worst | KL mean / worst |
+|---|---|---|---|
+| fp8 noise | 33/33 | 0.062 / 0.189 | 0.0012 / 0.013 |
+| tq4 | 31/33 | 0.119 / 0.292 | 0.0108 / 0.075 |
+| tq4 + tq4 idx | 31/33 | 0.126 / 0.328 | 0.0129 / 0.100 |
+
+**moe compare at 1M** (vs fp8, 32 forced tokens):
+* fp8 noise: 31/33, KL 0.0041 / 0.045.
+* tq4: 31/33, KL 0.0144 / 0.063.
+
+**Indexer selection overlap vs bf16 keys** (`--kv-idx-shadow 1`, 650 sparse decode rows, mean / min):
+
+| scan keys | 128K | 1M |
+|---|---|---|
+| FP8 keys | 0.973 / 0.951 | 0.964 / 0.936 |
+| **tq4 keys** | **0.907 / 0.822** | **0.878 / 0.775** |
+| tq4 scan + bf16 rerank (`--kv-idx-tq4 scan`) | 1.0000 / 0.998 | 0.998 / 0.912 |
+
+At 1M, decode with the tq4 rerank copy runs at 35.0 tok/s (MTP off), the same as with the FP8 copy.
+
+* Pure tq4 indexer keys select clearly differently from bf16. The selection is less faithful than with FP8 keys, but the end-to-end effect (KL above) is small, because the swapped groups have near-tie scores.
+* tq4 scan + bf16 rerank keeps the exact selection at 64 + 4 B/group extra instead of 132 for the FP8 copy.
+
+**Decode tok/s** (MTP off / `--spec 3`):
+
+| context | fp8 | tq4 | tq4 + tq4 idx |
+|---|---|---|---|
+| 4K (`--long 4000`) | 43.6, 44.2 / 62.2, 61.9 | 38.5, 45.0 / 60.3, 58.3 | |
+| 128K | 37.0, 37.7 / 42.7, 40.3 | 37.0, 37.0 / 45.3, 43.5 | 38.4, 36.7 / 47.5, 41.6 |
+| 262K | 35.5, 37.4 / 42.5, 41.9 | 36.8, 36.3 / 44.5, 42.2 | 36.6, 36.6 / 42.6, 42.3 |
+| 1M (bf16 idx + FP8 rerank) | 35.1, 34.7 / 40.1, 33.4* | 34.1, 34.5 / 41.7, 43.9 | |
+
+* Single-sequence decode speed is unchanged within noise. One-sequence decode is MoE-bound, and the sparse-attention kernels read 2x fewer bytes but were not the bottleneck.
+* The spec-3 spread comes from varying acceptance (70–77%).
+* \* That run's MTP controller fell to k=1 at 50% acceptance; this is MTP variance, not KV.
+* Prefill:
+
+  | context | fp8 | tq4 |
+  |---|---|---|
+  | 128K | 1964 tok/s | 1897 tok/s (the encoder runs in the post kernel) |
+  | 262K | 1763 tok/s | 1797 tok/s |
+  | **1M** | **943 tok/s (18.3 min)** | **1228 tok/s (14.1 min)**: long-context prefill is staging/PCIe-bound and tq4 halves the bytes |
+* 1M prefix load + warm-up: 3.5–3.9 s with fp8 (14.75 GB of RAM tier) vs 1.7–2.1 s with tq4 (8.92 GB).
+
+* Prefix load + warm-up at 262K: 0.77 s with fp8 (3.72 GB) vs 0.40 s with tq4 (2.25 GB). Process private RAM is 1.7 GB lower, and device VRAM ~0.2 GB lower.
+* The speed win of tq4 is capacity: 2x the tokens per GB of RAM/VRAM, which means more sequences per box (262K: ~7–8 vs ~4) and more of a long context in the hot pool / RAM instead of NVMe.
+
+### Recommendation
+* **Keep FP8 as the default.** The 4-bit target "≤ FP8 rel-L2" is not met, and no 4-bit scheme can meet it (see above).
+* **`--kv-dtype tq4` is the capacity mode.** It costs ~0.007–0.011 nats/token mean KL vs FP8 at 8K–262K (5–9x the run-to-run floor; for scale, FP8 vs bf16 dense weights is 0.047). It halves KV RAM/VRAM, finds the needle at every length tested, and keeps single-sequence decode speed. It is the right choice for multi-sequence 262K serving and for 1M–4M contexts that otherwise spill to NVMe.
+* **Indexer keys:** `--kv-idx-tq4 on` saves the most VRAM (1M: 880 MB), at a measurable selection change (0.91 overlap). `--kv-idx-tq4 scan` (bf16 keys + tq4 rerank copy) is exact and saves 64 B/group vs the FP8 copy.
+* **tq3 is not recommended.** Its KL is ~2x tq4 and some argmax flips happen early.
+* **k8v4 / k5v4** were not measurably better than tq4 on the real model, so tq4 is the better trade.
+
+### Tests added
+* `kernels tq_encode_bit_exact`: CUDA encoder vs `tq::encode`, codes + gains bit-exact (dim 256 × 3/4/5 bits, dim 128 × 4 bits, including zero and constant vectors).
+* `attention`:
+  * `short_vs_reference_{tq4,tq3,k8v4,k5v4,k8v3,k4v3_idx_fp8}`: engine vs the format-emulating reference, same-math 2–4e-3. hf-bf16 bounds are 0.2 for 4-bit formats and 0.35 for 3-bit formats.
+  * `short_vs_reference_idx_tq4[_kv_tq4]`: selection overlap 1.0 vs the same-key reference.
+  * `chunk_select_matches_sequential_tq4`: bit-identical, 0 differences.
+  * `mma_attention_matches_scalar_{tq4,k5v4,k8v3}`: rel-L2 ~7e-4.
+* `tiers`:
+  * `*_tq4/_k5v4/_k4v3/_k8v4/_tq3`: bit-identical across VRAM/RAM/NVMe, truncate, prefix persist/load and MRoPE persist.
+  * `forward_multi_matches_forward[_tq4]`: also covers `promote_quota`.
+* `yarn_memory`:
+  * `memory_accounting_matches_allocation_formats`: plan == allocation for every format × indexer option.
+  * `kv_format_memory_table`.
+* `hf_parity kv_compression_accuracy` (ignored): extended with all formats and tq4 indexer keys.
+
+### Not done / limits
+* **No FP8 → tq prefix converter.** Prefixes are regenerated natively: 1M takes ~23 min of prefill.
+* **`promote_quota` is untested on the real model.** It is a measured-by-C knob.
+* **`forward_multi` still syncs once per layer** while any batched (seq, layer) has NVMe-only blocks. Size the warm tier for all sequences to avoid it.
+* **The KV formats are not wired into the dense (non-sparse) path.** `DenseAttentionBaseline` is FP8/bf16 only.
+* **No per-layer mixed formats.** The literature suggests keeping boundary layers at higher precision; this was not tried.

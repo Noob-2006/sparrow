@@ -296,3 +296,57 @@ pub fn q4_qdq(x: &[f32], group: usize) -> Vec<f32> {
     }
     out
 }
+
+/// `attend` for any K/V storage format (round 3). `kv(t)` returns the stored K and V of token t as the engine
+/// decodes them, 2 x 256 each: FP8 value * scale (original domain) for 8-bit components, gain * codebook value
+/// (rotated domain) for TurboQuant components. With TurboQuant K the query is rotated exactly as the post kernel
+/// does (f32 WHT, then bf16); with TurboQuant V the f64 output is un-rotated before the bf16 rounding and gate.
+pub fn attend_fmt(qp: &TokPost, tokens: &[usize], kv: &dyn Fn(usize) -> (Vec<f32>, Vec<f32>), kbits: u32, vbits: u32) -> Vec<f32> {
+    use crate::tq;
+    let kvs: Vec<(Vec<f32>, Vec<f32>)> = tokens.iter().map(|&t| kv(t)).collect();
+    let mut out = vec![0f32; 4096];
+    for h in 0..16 {
+        let kh = h / 8;
+        let q0 = &qp.q[h * 256..(h + 1) * 256];
+        let q: Vec<f32> = if kbits != 8 { tq::rotate_f32(q0, tq::SALT_KV).iter().map(|&v| rbf(v)).collect() } else { q0.to_vec() };
+        let logits: Vec<f64> = kvs.iter().map(|(k, _)| (0..256).map(|d| q[d] as f64 * k[kh * 256 + d] as f64).sum::<f64>() / 16.0).collect();
+        let m = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let p: Vec<f64> = logits.iter().map(|&l| (l - m).exp()).collect();
+        let l: f64 = p.iter().sum();
+        let mut o: Vec<f64> = (0..256).map(|d| kvs.iter().zip(&p).map(|((_, v), &pi)| pi * v[kh * 256 + d] as f64).sum::<f64>() / l).collect();
+        if vbits != 8 {
+            o = tq::unrotate_f64(&o, tq::SALT_KV);
+        }
+        for d in 0..256 {
+            let g = qp.gate[h * 256 + d];
+            let sg = rbf((1.0 / (1.0 + (-(g as f64)).exp())) as f32);
+            out[h * 256 + d] = rbf(rbf(o[d] as f32) * sg);
+        }
+    }
+    out
+}
+
+/// Stored (decoded) K or V row of one token (2 heads x 256) in `bits` (see `attend_fmt`).
+pub fn kv_store_heads(x: &[f32], bits: u32) -> Vec<f32> {
+    x.chunks(256)
+        .flat_map(|h| {
+            let (b, sc) = crate::tq::store_vec(h, bits);
+            crate::tq::load_vec(&b, bits).into_iter().map(move |v| v * sc)
+        })
+        .collect()
+}
+
+/// Indexer score with TurboQuant 4-bit keys exactly as the engine computes it: per head the query is rotated
+/// (f32 WHT, bf16-rounded) and dotted with the rotated-domain key gain * codebook value.
+pub fn index_score_tq4(iq: &[f32], comp: &[f32]) -> f64 {
+    use crate::tq;
+    let (c, g) = tq::encode(comp, 4, tq::SALT_IDX);
+    let k = tq::decode_rot(&c, g, 4);
+    let mut s = 0f64;
+    for h in 0..4 {
+        let q: Vec<f32> = tq::rotate_f32(&iq[h * 128..(h + 1) * 128], tq::SALT_IDX).iter().map(|&v| rbf(v)).collect();
+        let d: f64 = (0..128).map(|j| q[j] as f64 * k[j] as f64).sum();
+        s += d.max(0.0);
+    }
+    s / (128f64).sqrt()
+}

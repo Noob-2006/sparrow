@@ -7,6 +7,8 @@
 //! keys are only needed to rebuild the compression tail after a deep `truncate` / for `persist_prefix`, so
 //! (round 2c) they live in a separate NVMe raw-key file (`ColdStore::write_raw`), never in RAM: 20 % more
 //! blocks per GB of pinned RAM. Prefix files keep the full BLOCK_BYTES payload per block.
+//! Round 3: the HOT part depends on the K/V format (`KvFormat::hot_bytes`: FP8 66,560 B, tq4 33,792 B, ...);
+//! the constants below are the FP8 values, the pools take their slot size at construction.
 use anyhow::{anyhow, bail, Context, Result};
 use moe_api::{DeviceBuffer, PinnedBuffer, SeqId};
 use std::fs::{File, OpenOptions};
@@ -84,17 +86,19 @@ impl Clock {
 pub struct HotPool {
     pub buf: Option<DeviceBuffer>,
     pub clock: Clock,
+    /// slot bytes (format dependent)
+    pub slot: usize,
 }
 impl HotPool {
-    pub fn new(n: usize) -> Result<Self> {
-        let buf = if n > 0 { Some(DeviceBuffer::new(n * HOT_BYTES).context("hot KV pool")?) } else { None };
-        Ok(Self { buf, clock: Clock::new(n) })
+    pub fn new(n: usize, slot: usize) -> Result<Self> {
+        let buf = if n > 0 { Some(DeviceBuffer::new(n * slot).context("hot KV pool")?) } else { None };
+        Ok(Self { buf, clock: Clock::new(n), slot })
     }
     pub fn ptr(&self, s: u32) -> u64 {
-        self.buf.as_ref().unwrap().ptr().0 + (s as u64) * HOT_BYTES as u64
+        self.buf.as_ref().unwrap().ptr().0 + (s as u64) * self.slot as u64
     }
     pub fn bytes(&self) -> usize {
-        self.clock.len() * HOT_BYTES
+        self.clock.len() * self.slot
     }
 }
 
@@ -105,40 +109,42 @@ pub struct WarmPool {
     pub clock: Clock,
     /// write-back epoch of the data in each slot (see SparseAttention::wb_epoch)
     pub epoch: Vec<u64>,
+    /// slot bytes (format dependent)
+    pub slot: usize,
 }
 impl WarmPool {
-    pub fn new(n: usize, per_chunk: usize) -> Result<Self> {
+    pub fn new(n: usize, per_chunk: usize, slot: usize) -> Result<Self> {
         let per_chunk = per_chunk.max(1);
         let mut chunks = Vec::new();
         let mut dev = Vec::new();
         let mut left = n;
         while left > 0 {
             let k = left.min(per_chunk);
-            let b = PinnedBuffer::new(k * WARM_BYTES).map_err(|e| anyhow!("pinned warm KV chunk ({} MB): {e}", k * WARM_BYTES >> 20))?;
+            let b = PinnedBuffer::new(k * slot).map_err(|e| anyhow!("pinned warm KV chunk ({} MB): {e}", k * slot >> 20))?;
             dev.push(crate::ffi::host_dev_ptr(b.as_ptr())?);
             chunks.push(b);
             left -= k;
         }
-        Ok(Self { chunks, dev, per_chunk, clock: Clock::new(n), epoch: vec![0; n] })
+        Ok(Self { chunks, dev, per_chunk, clock: Clock::new(n), epoch: vec![0; n], slot })
     }
     pub fn host(&self, s: u32) -> *mut u8 {
         let (c, i) = (s as usize / self.per_chunk, s as usize % self.per_chunk);
-        unsafe { self.chunks[c].as_ptr().add(i * WARM_BYTES) }
+        unsafe { self.chunks[c].as_ptr().add(i * self.slot) }
     }
     pub fn slice(&self, s: u32) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.host(s), WARM_BYTES) }
+        unsafe { std::slice::from_raw_parts(self.host(s), self.slot) }
     }
     #[allow(clippy::mut_from_ref)]
     pub fn slice_mut(&self, s: u32) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.host(s), WARM_BYTES) }
+        unsafe { std::slice::from_raw_parts_mut(self.host(s), self.slot) }
     }
     /// device-usable (zero-copy) address of the slot
     pub fn dev(&self, s: u32) -> u64 {
         let (c, i) = (s as usize / self.per_chunk, s as usize % self.per_chunk);
-        self.dev[c] + (i * WARM_BYTES) as u64
+        self.dev[c] + (i * self.slot) as u64
     }
     pub fn bytes(&self) -> usize {
-        self.clock.len() * WARM_BYTES
+        self.clock.len() * self.slot
     }
 }
 
@@ -201,10 +207,12 @@ pub struct ColdStore {
     dir: PathBuf,
     pub bytes_written: u64,
     pub bytes_read: u64,
+    /// spill record bytes (= the format's hot bytes)
+    rec: usize,
 }
 impl ColdStore {
-    pub fn new(dir: &Path) -> Self {
-        Self { files: Vec::new(), spill: None, free: Vec::new(), next: 0, raw: None, raw_free: Vec::new(), raw_next: 0, dir: dir.to_path_buf(), bytes_written: 0, bytes_read: 0 }
+    pub fn new(dir: &Path, rec: usize) -> Self {
+        Self { files: Vec::new(), spill: None, free: Vec::new(), next: 0, raw: None, raw_free: Vec::new(), raw_next: 0, dir: dir.to_path_buf(), bytes_written: 0, bytes_read: 0, rec }
     }
     fn new_file(&mut self, kind: &str) -> Result<usize> {
         std::fs::create_dir_all(&self.dir)?;
@@ -226,16 +234,17 @@ impl ColdStore {
         self.spill = Some(i);
         Ok(i)
     }
-    /// Spill the HOT part (`data[..WARM_BYTES]`) of a block.
+    /// Spill the HOT part (`data[..rec]`) of a block.
     pub fn write_block(&mut self, data: &[u8]) -> Result<(u32, u64)> {
         let id = self.spill_id()?;
+        let rec = self.rec;
         let off = self.free.pop().unwrap_or_else(|| {
             let o = self.next;
-            self.next += WARM_BYTES as u64;
+            self.next += rec as u64;
             o
         });
-        pwrite(&self.files[id].as_ref().unwrap().file, &data[..WARM_BYTES], off)?;
-        self.bytes_written += WARM_BYTES as u64;
+        pwrite(&self.files[id].as_ref().unwrap().file, &data[..rec], off)?;
+        self.bytes_written += rec as u64;
         Ok((id as u32, off))
     }
     /// Store the raw indexer keys (`data[..RAW_BYTES]`) of a block in the raw-key file.
@@ -281,7 +290,7 @@ impl ColdStore {
         Ok((self.files.len() - 1) as u32)
     }
     pub fn spill_bytes(&self) -> u64 {
-        self.next - self.free.len() as u64 * WARM_BYTES as u64
+        self.next - self.free.len() as u64 * self.rec as u64
     }
     pub fn raw_bytes(&self) -> u64 {
         self.raw_next - self.raw_free.len() as u64 * RAW_BYTES as u64
@@ -301,6 +310,16 @@ pub fn check_layout() -> Result<()> {
     let hb = unsafe { crate::ffi::moe_kv_hot_bytes() } as usize;
     if hb != HOT_BYTES {
         bail!("HOT_BYTES mismatch: cuda {hb} vs rust {HOT_BYTES}");
+    }
+    for f in crate::tq::KvFormat::ALL {
+        let (k, v) = f.bits();
+        let c = unsafe { crate::ffi::moe_kv_hot_bytes_fmt(k as i32, v as i32) } as usize;
+        if c != f.hot_bytes() {
+            bail!("{f}: hot bytes cuda {c} vs rust {}", f.hot_bytes());
+        }
+    }
+    if crate::tq::KvFormat::Fp8.hot_bytes() != HOT_BYTES {
+        bail!("FP8 format size");
     }
     Ok(())
 }

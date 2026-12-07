@@ -4,14 +4,25 @@ use moe_api::{DeviceBuffer, FullAttention, Hidden, SeqId, Stream};
 use moe_kv::mock::{synth_x, test_config, MockWeights};
 use moe_kv::reference::{self as rf, RefWeights, TokNorm, TokPost};
 use moe_kv::weights::{read_layer, HostAttnWeights};
-use moe_kv::{KvOptions, RopeParams, SparseAttention};
+use moe_kv::{KvFormat, KvOptions, RopeParams, SparseAttention};
 use std::path::PathBuf;
 
 pub const LAYER: usize = 3;
 
+thread_local! {
+    /// K/V format used by `opts_small` / the tier tests of the current test thread (round 3)
+    static KVF: std::cell::Cell<KvFormat> = const { std::cell::Cell::new(KvFormat::Fp8) };
+}
+pub fn kvf() -> KvFormat {
+    KVF.with(|c| c.get())
+}
+pub fn set_kvf(f: KvFormat) {
+    KVF.with(|c| c.set(f))
+}
+
 pub fn fast_dir(tag: &str) -> PathBuf {
     let base = std::env::var("MOE_FAST_DIR").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../fast").into());
-    let d = PathBuf::from(base).join(format!("m5_test_{tag}_{}", std::process::id()));
+    let d = PathBuf::from(base).join(format!("m5_test_{tag}_{}_{}", kvf().name(), std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -70,10 +81,29 @@ pub struct RefSeq {
     pub rope_pos: Option<Vec<[i64; 3]>>,
     /// emulate the engine's 4-bit (g32) compressed indexer keys (takes precedence over idx_fp8)
     pub idx_q4: bool,
+    /// K/V storage format emulated by `kq` (the "same math" output); set before `push`
+    pub kv_format: KvFormat,
+    /// emulate TurboQuant 4-bit compressed indexer keys (takes precedence over idx_q4 / idx_fp8)
+    pub idx_tq4: bool,
 }
 impl RefSeq {
     pub fn new(hw: &HostAttnWeights, rope: RopeParams) -> Self {
-        Self { w: RefWeights::from_host(hw), rope, eps: 1e-6, norms: vec![], posts: vec![], comp: vec![], kv_fp8: false, idx_fp8: false, kq: vec![], eager_bf16: false, rope_pos: None, idx_q4: false }
+        Self {
+            w: RefWeights::from_host(hw),
+            rope,
+            eps: 1e-6,
+            norms: vec![],
+            posts: vec![],
+            comp: vec![],
+            kv_fp8: false,
+            idx_fp8: false,
+            kq: vec![],
+            eager_bf16: false,
+            rope_pos: None,
+            idx_q4: false,
+            kv_format: kvf(),
+            idx_tq4: false,
+        }
     }
     pub fn push(&mut self, x: &[Vec<bf16>]) {
         let xf: Vec<Vec<f32>> = x.iter().map(|r| r.iter().map(|v| v.to_f32()).collect()).collect();
@@ -85,7 +115,8 @@ impl RefSeq {
                 Some(rp) => rf::at_pos_mrope(&n, &self.rope, rp[pos]),
                 None => rf::at_pos(&n, &self.rope, pos),
             };
-            self.kq.push((rf::fp8_qdq_heads(&tp.k, 256), rf::fp8_qdq_heads(&tp.v, 256)));
+            let (kb, vb) = self.kv_format.bits();
+            self.kq.push((rf::kv_store_heads(&tp.k, kb), rf::kv_store_heads(&tp.v, vb)));
             self.posts.push(tp);
             self.norms.push(n);
             if (pos + 1) % 4 == 0 {
@@ -103,7 +134,9 @@ impl RefSeq {
         let vis = (p + 1) / 4;
         (0..vis)
             .map(|g| {
-                if self.idx_q4 {
+                if self.idx_tq4 {
+                    rf::index_score_tq4(&self.posts[p].iq, &self.comp[g])
+                } else if self.idx_q4 {
                     rf::index_score(&self.posts[p].iq, &rf::q4_qdq(&self.comp[g], 32))
                 } else if self.idx_fp8 {
                     rf::index_score(&self.posts[p].iq, &rf::fp8_qdq(&self.comp[g]))
@@ -119,7 +152,8 @@ impl RefSeq {
     pub fn output(&self, p: usize, sel: &[i32]) -> Vec<f32> {
         let toks = rf::tokens_for(sel, p);
         let a = if self.kv_fp8 {
-            rf::attend(&self.posts[p], &toks, &|t| self.kq[t].clone())
+            let (kb, vb) = self.kv_format.bits();
+            rf::attend_fmt(&self.posts[p], &toks, &|t| self.kq[t].clone(), kb, vb)
         } else if self.eager_bf16 {
             rf::attend_eager_bf16(&self.posts[p], &toks, &|t| (self.posts[t].k.clone(), self.posts[t].v.clone()))
         } else {
@@ -146,6 +180,7 @@ pub fn opts_small(tag_dir: &std::path::Path) -> KvOptions {
         warm_blocks: 1024,
         warm_chunk_blocks: 512,
         cold_dir: tag_dir.to_path_buf(),
+        kv_format: kvf(),
         ..Default::default()
     }
 }

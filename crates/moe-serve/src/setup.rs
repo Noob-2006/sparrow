@@ -37,6 +37,11 @@ pub struct Args {
     pub no_vision: bool,
     /// Free the vision weights (~0.9 GB VRAM) after every image/video request (reloaded on demand, ~0.5 s).
     pub vision_unload: bool,
+    /// Round 3 continuous batching: max live requests, prefill chunk (tokens) while others decode, and the
+    /// largest number of decoding requests for which MTP speculation is used (else batched plain steps).
+    pub max_batch: usize,
+    pub prefill_chunk: usize,
+    pub spec_max_active: usize,
 }
 
 impl Default for Args {
@@ -62,6 +67,9 @@ impl Default for Args {
             seed: None,
             no_vision: false,
             vision_unload: false,
+            max_batch: 8,
+            prefill_chunk: 512,
+            spec_max_active: 1,
         }
     }
 }
@@ -81,7 +89,10 @@ pub const USAGE: &str = "options:
   --reasoning-effort E      xhigh|high|low|off
   --prompt TEXT             (moe-chat) one-shot: answer TEXT and exit
   --no-vision               real model: do not load the vision encoder (images/videos rejected)
-  --vision-unload           real model: free the vision weights after each image/video request";
+  --vision-unload           real model: free the vision weights after each image/video request
+  --max-batch N             continuous batching: max requests decoding together [8]; 1 = one at a time
+  --prefill-chunk N         prompt tokens per prefill chunk while other requests decode [512]; 0 = whole prompt
+  --spec-max-active N       MTP speculation only while <= N requests decode, else batched plain steps [1]";
 
 pub fn parse_args(it: impl IntoIterator<Item = String>) -> Result<Args> {
     let mut a = Args::default();
@@ -117,6 +128,9 @@ pub fn parse_args(it: impl IntoIterator<Item = String>) -> Result<Args> {
             "--prompt" => a.prompt = Some(val(&mut it, &k)?),
             "--no-vision" => a.no_vision = true,
             "--vision-unload" => a.vision_unload = true,
+            "--max-batch" => a.max_batch = val(&mut it, &k)?.parse()?,
+            "--prefill-chunk" => a.prefill_chunk = val(&mut it, &k)?.parse()?,
+            "--spec-max-active" => a.spec_max_active = val(&mut it, &k)?.parse()?,
             "-h" | "--help" => bail!("{USAGE}"),
             other => bail!("unknown option {other}\n{USAGE}"),
         }
@@ -214,7 +228,7 @@ pub fn build_with_vision(a: &Args, lm: Option<Box<dyn SpecLm>>, vision: Option<V
     }
     defaults.seed = a.seed;
     let spec = SpecConfig { enabled: a.spec, max_k: a.max_k, adaptive: a.adaptive_k, ..Default::default() };
-    let ecfg = EngineConfig { spec, max_queue: a.max_queue, default_max_tokens: a.max_tokens, hinter: None };
+    let ecfg = EngineConfig { spec, max_queue: a.max_queue, default_max_tokens: a.max_tokens, hinter: None, max_batch: a.max_batch.max(1), prefill_chunk: a.prefill_chunk, spec_max_active: a.spec_max_active };
     let metrics = Arc::new(Metrics::default());
     let engine = EngineHandle::start_with_vision(lm, codec, ecfg, metrics, vision);
     let default_encode = EncodeOptions { reasoning_effort: a.reasoning_effort, ..Default::default() };

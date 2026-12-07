@@ -47,6 +47,9 @@ unsafe extern "C" {
         ring: *mut c_void,
         ring_mask: i32,
         rpos: *const i32,
+        kfmt: i32,
+        vfmt: i32,
+        qidx_rot: *mut f32,
         st: cudaStream_t,
     ) -> i32;
     pub fn moe_kv_compress(
@@ -67,6 +70,7 @@ unsafe extern "C" {
     ) -> i32;
     pub fn moe_kv_select(
         qidx: *const f32,
+        qrot: *const f32,
         tq: i32,
         rowpos0: i32,
         keys8: *const c_void,
@@ -169,6 +173,80 @@ unsafe extern "C" {
         st: cudaStream_t,
     ) -> i32;
     pub fn moe_kv_hot_bytes() -> i32;
+    // round 3: TurboQuant / mixed K/V formats (kb, vb in {8 = FP8, 3, 4, 5})
+    pub fn moe_kv_hot_bytes_fmt(kb: i32, vb: i32) -> i32;
+    pub fn moe_kv_attention_fmt(
+        q: *const c_void,
+        sel: *const i32,
+        sel_cnt: *const i32,
+        t: i32,
+        pos0: i32,
+        table: *const u64,
+        scale: f32,
+        nsplit: i32,
+        gate: *const c_void,
+        out: *mut c_void,
+        pm: *mut f32,
+        pl: *mut f32,
+        pacc: *mut f32,
+        kb: i32,
+        vb: i32,
+        st: cudaStream_t,
+    ) -> i32;
+    pub fn moe_kv_attention_mma_fmt(
+        q: *const c_void,
+        sel: *const i32,
+        sel_cnt: *const i32,
+        t: i32,
+        pos0: i32,
+        table: *const u64,
+        scale: f32,
+        gate: *const c_void,
+        out: *mut c_void,
+        glocal: *const u64,
+        kb: i32,
+        vb: i32,
+        st: cudaStream_t,
+    ) -> i32;
+    pub fn moe_kv_gstage_fmt(
+        sel: *const i32,
+        sel_cnt: *const i32,
+        t: i32,
+        table: *const u64,
+        ngroups: i32,
+        hot_lo: u64,
+        hot_hi: u64,
+        stage: *mut c_void,
+        cap: i32,
+        glocal: *mut u64,
+        mark: *mut u8,
+        count: *mut i32,
+        src: *mut u64,
+        copy_ctas: i32,
+        kb: i32,
+        vb: i32,
+        st: cudaStream_t,
+    ) -> i32;
+    pub fn moe_kv_stage_fmt(
+        sel: *const i32,
+        sel_cnt: *const i32,
+        t: i32,
+        table: *const u64,
+        nblocks: i32,
+        hot_lo: u64,
+        hot_hi: u64,
+        stage: *mut c_void,
+        cap: i32,
+        local: *mut u64,
+        mark: *mut u8,
+        count: *mut i32,
+        src: *mut u64,
+        copy_ctas: i32,
+        hot: i32,
+        st: cudaStream_t,
+    ) -> i32;
+    pub fn moe_kv_idx16_to_tq4(k16: *const c_void, g0: i32, n: i32, keys8: *mut c_void, kscale: *mut f32, st: cudaStream_t) -> i32;
+    pub fn moe_kv_tq_encode_test(x: *const f32, n: i32, dim: i32, bits: i32, codes: *mut u8, gains: *mut f32, st: cudaStream_t) -> i32;
     pub fn moe_kv_cap() -> i32;
 
     // cudart (statically linked through moe-api)

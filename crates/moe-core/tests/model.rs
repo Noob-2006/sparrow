@@ -445,6 +445,30 @@ fn tiny_export_import_seq_continues_identically() {
     assert!(m.truncate(b, n - 1).is_err());
 }
 
+/// A state exported with state_ring 4 imports into a model with state_ring 2 (round 3: long prefixes saved once,
+/// loaded with the smaller ring for many concurrent sequences) and continues bit-identically.
+#[test]
+fn tiny_import_seq_other_state_ring() {
+    let dir = need_tiny!();
+    let g = golden(&dir);
+    let n = g.prompt.len() - 4;
+    let mut m4 = load(&dir, ModelOptions { chunk: 8, state_ring: 4, ..ModelOptions::exact() });
+    let a = m4.new_seq().unwrap();
+    m4.forward(a, &g.prompt[..n], false).unwrap();
+    let blob = m4.export_seq(a).unwrap();
+    drop(m4);
+    let mut m2 = load(&dir, ModelOptions { chunk: 8, state_ring: 2, ..ModelOptions::exact() });
+    let r = m2.new_seq().unwrap();
+    m2.forward(r, &g.prompt[..n], false).unwrap();
+    let want = m2.forward(r, &g.prompt[n..n + 1], false).unwrap().logits;
+    m2.truncate(r, n).unwrap(); // rollback depth 1 with ring 2
+    let (sa, sm) = m2.attn_seqs(r).unwrap();
+    let b = m2.import_seq(sa, sm, &blob).unwrap();
+    let got = m2.forward(b, &g.prompt[n..n + 1], false).unwrap().logits;
+    println!("ring 4 -> 2 import: rel err {:.3e}", rel_err(&got, &want));
+    assert!(rel_err(&got, &want) < 1e-5, "imported (ring 4 -> 2) sequence differs");
+}
+
 /// Device argmax paths (greedy speculative decoding): `forward_argmax` / `mtp_draft_argmax` equal the host
 /// argmax of the logits of `forward(.., true)` / `mtp_draft_chain`, and a pruned draft head only changes drafts.
 #[test]
@@ -503,4 +527,122 @@ fn tiny_draft_vocab_gather() {
     let (d, _) = a.mtp_draft_argmax(sa, &oa.last_hidden, g.prompt[n]).unwrap();
     assert!(d < 8 || g.prompt[..n].contains(&d), "draft {d} not in the draft vocabulary");
     println!("draft vocab: full {full} gathered {gat} pruned {d}");
+}
+
+/// Round 3: a multi-sequence decode step (`forward_batch`) gives every sequence the same logits as running it
+/// alone: 3 sequences with different prompts / positions, single-token steps, a mixed verify-like step (2/1/3
+/// tokens) with rollback, MTP drafts after batched steps (batched MTP shadow pass), graphs on and off, and the
+/// device argmax mode.
+#[test]
+fn tiny_forward_batch_matches_single() {
+    use moe_core::{BatchItem, BatchOutMode};
+    let dir = need_tiny!();
+    let g = golden(&dir);
+    let v = g.vocab;
+    let p = &g.prompt;
+    let prompts: Vec<Vec<u32>> = vec![p[..8].to_vec(), p[3..14].to_vec(), p.iter().rev().take(5).copied().collect()];
+    // teacher-forced continuation tokens per sequence (8 steps)
+    let cont: Vec<Vec<u32>> = (0..3).map(|i| (0..8).map(|k| p[(5 * i + 3 * k + 1) % p.len()]).collect()).collect();
+    // step plan: 1 token each, except step 3 = (2, 1, 3) tokens and then a rollback keeping (1, 1, 2)
+    for graphs in [true, false] {
+        let opts = ModelOptions { chunk: 16, graphs, ..ModelOptions::exact() };
+        // reference: every sequence alone
+        let mut refm = load(&dir, opts.clone());
+        let mut ref_rows: Vec<Vec<Vec<f32>>> = vec![vec![]; 3];
+        let mut ref_mtp: Vec<Vec<f32>> = vec![];
+        for i in 0..3 {
+            let s = refm.new_seq().unwrap();
+            let o = refm.forward(s, &prompts[i], false).unwrap();
+            let mut hid = o.last_hidden;
+            let _ = &mut hid;
+            let mut k = 0;
+            for step in 0..6 {
+                let n = if step == 3 { [2, 1, 3][i] } else { 1 };
+                let toks = &cont[i][k..k + n];
+                let l = refm.seq_len(s);
+                let o = refm.forward(s, toks, true).unwrap();
+                for r in 0..n {
+                    ref_rows[i].push(o.logits[r * v..(r + 1) * v].to_vec());
+                }
+                if step == 3 {
+                    let keep = [1, 1, 2][i];
+                    refm.truncate(s, l + keep).unwrap();
+                    k += keep;
+                } else {
+                    k += n;
+                }
+            }
+            let h = refm.seq_hidden(s).unwrap();
+            let last = cont[i][k];
+            ref_mtp.push(refm.mtp_draft(s, &h, last).unwrap());
+        }
+        // batched
+        let mut m = load(&dir, opts.clone());
+        let seqs: Vec<_> = (0..3).map(|i| {
+            let s = m.new_seq().unwrap();
+            m.forward(s, &prompts[i], false).unwrap();
+            s
+        }).collect();
+        let mut got: Vec<Vec<Vec<f32>>> = vec![vec![]; 3];
+        let mut ks = [0usize; 3];
+        for step in 0..6 {
+            let ns: Vec<usize> = (0..3).map(|i| if step == 3 { [2, 1, 3][i] } else { 1 }).collect();
+            let lens: Vec<usize> = seqs.iter().map(|&s| m.seq_len(s)).collect();
+            let items: Vec<BatchItem> = (0..3).map(|i| BatchItem { seq: seqs[i], tokens: &cont[i][ks[i]..ks[i] + ns[i]] }).collect();
+            let o = m.forward_batch(&items, BatchOutMode::Logits).unwrap();
+            // the argmax mode must agree with the logits
+            for i in 0..3 {
+                let (r0, n) = o.rows[i];
+                assert_eq!(n, ns[i]);
+                for r in 0..n {
+                    got[i].push(o.logits[(r0 + r) * v..(r0 + r + 1) * v].to_vec());
+                }
+            }
+            if step == 3 {
+                for i in 0..3 {
+                    let keep = [1, 1, 2][i];
+                    m.truncate(seqs[i], lens[i] + keep).unwrap();
+                    ks[i] += keep;
+                }
+            } else {
+                for k in ks.iter_mut() {
+                    *k += 1;
+                }
+            }
+        }
+        // one more argmax-mode step on copies? compare its argmax against a logits-mode step on a fresh batch
+        for i in 0..3 {
+            assert_eq!(got[i].len(), ref_rows[i].len());
+            let mut worst = 0f32;
+            for (r, (a, b)) in got[i].iter().zip(&ref_rows[i]).enumerate() {
+                let e = rel_err(a, b);
+                worst = worst.max(e);
+                assert!(e < 2e-3, "graphs {graphs} seq {i} row {r}: rel err {e}");
+                assert_eq!(argmax(a), argmax(b), "graphs {graphs} seq {i} row {r}");
+            }
+            let h = m.seq_hidden(seqs[i]).unwrap();
+            let d = m.mtp_draft(seqs[i], &h, cont[i][ks[i]]).unwrap();
+            let e = rel_err(&d, &ref_mtp[i]);
+            // noise floor: the same reference draft computed twice (expert atomics order)
+            println!("graphs {graphs} seq {i}: {} rows ok (worst rel err {worst:.3e}), MTP draft rel err {e:.3e}, argmax {} vs {}", got[i].len(), argmax(&d), argmax(&ref_mtp[i]));
+            assert!(e < 1e-2, "MTP after batch: {e}");
+            assert_eq!(argmax(&d), argmax(&ref_mtp[i]));
+        }
+        // device argmax mode == host argmax of logits mode (fresh model, same prefix)
+        let mut m2 = load(&dir, opts.clone());
+        let mut m3 = load(&dir, opts);
+        let s2: Vec<_> = (0..3).map(|i| { let s = m2.new_seq().unwrap(); m2.forward(s, &prompts[i], false).unwrap(); s }).collect();
+        let s3: Vec<_> = (0..3).map(|i| { let s = m3.new_seq().unwrap(); m3.forward(s, &prompts[i], false).unwrap(); s }).collect();
+        let it2: Vec<BatchItem> = (0..3).map(|i| BatchItem { seq: s2[i], tokens: &cont[i][..1] }).collect();
+        let it3: Vec<BatchItem> = (0..3).map(|i| BatchItem { seq: s3[i], tokens: &cont[i][..1] }).collect();
+        let a = m2.forward_batch(&it2, BatchOutMode::Argmax).unwrap().argmax;
+        let l = m3.forward_batch(&it3, BatchOutMode::Logits).unwrap().logits;
+        let b: Vec<u32> = (0..3).map(|r| argmax(&l[r * v..(r + 1) * v]) as u32).collect();
+        assert_eq!(a, b);
+        if graphs {
+            let (n, broken) = m.graph_info();
+            println!("captured graphs: {n}, broken: {broken}");
+            assert!(n > 0 && !broken);
+        }
+    }
 }

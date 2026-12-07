@@ -19,10 +19,13 @@ struct Server {
 }
 
 fn start(lm: Box<dyn SpecLm>, max_queue: usize) -> Server {
+    start_cfg(lm, EngineConfig { spec: SpecConfig::default(), max_queue, default_max_tokens: 512, hinter: None, ..Default::default() })
+}
+
+fn start_cfg(lm: Box<dyn SpecLm>, cfg: EngineConfig) -> Server {
     let codec = ByteCodec::default();
     let eos = vec![codec.token_id("<|im_end|>").unwrap(), codec.token_id("<|endoftext|>").unwrap()];
     let codec: Arc<dyn TextCodec> = Arc::new(codec);
-    let cfg = EngineConfig { spec: SpecConfig::default(), max_queue, default_max_tokens: 512, hinter: None };
     let engine = EngineHandle::start(lm, codec, cfg, Arc::new(Metrics::default()));
     let scfg = ServerConfig {
         model_name: "mock".into(),
@@ -289,7 +292,8 @@ fn cancellation_on_disconnect_and_queueing() {
 fn queue_full_is_rejected() {
     let mut m = MockLm::toy_chat(0.8);
     m.cost = MockCost { forward: Duration::from_millis(20), per_token: Duration::ZERO, mtp: Duration::ZERO };
-    let srv = start(Box::new(m), 1);
+    // one live request at a time (max_batch 1), queue of 1: of 4 simultaneous requests some get 503
+    let srv = start_cfg(Box::new(m), EngineConfig { max_queue: 1, default_max_tokens: 512, max_batch: 1, ..Default::default() });
     let addr = srv.addr;
     let hs: Vec<_> = (0..4)
         .map(|_| std::thread::spawn(move || post(addr, "/v1/completions", json!({"prompt": "x", "max_tokens": 20, "temperature": 0, "speculative": false}))))
@@ -339,4 +343,80 @@ fn tool_calls_are_parsed() {
     let evs = sse_events(&r.body);
     assert!(evs.iter().any(|e| e.contains("\"tool_calls\"") && e.contains("get_weather")));
     assert!(evs.iter().any(|e| e.contains("\"finish_reason\":\"tool_calls\"")));
+}
+
+/// Round 3: with continuous batching the queue limit still applies to requests that wait for a batch slot.
+#[test]
+fn queue_full_with_batching() {
+    let mut m = MockLm::toy_chat(0.8);
+    m.cost = MockCost { forward: Duration::from_millis(20), per_token: Duration::ZERO, mtp: Duration::ZERO };
+    let srv = start_cfg(Box::new(m), EngineConfig { max_queue: 1, default_max_tokens: 512, max_batch: 2, ..Default::default() });
+    let addr = srv.addr;
+    let hs: Vec<_> = (0..8)
+        .map(|_| std::thread::spawn(move || post(addr, "/v1/completions", json!({"prompt": "x", "max_tokens": 20, "temperature": 0, "speculative": false}))))
+        .collect();
+    let codes: Vec<u16> = hs.into_iter().map(|h| h.join().unwrap().0).collect();
+    eprintln!("[e2e] 8 requests, max_batch 2, max_queue 1: {codes:?}");
+    assert!(codes.iter().filter(|&&c| c == 200).count() >= 2, "{codes:?}");
+    assert!(codes.contains(&503), "{codes:?}");
+}
+
+/// Round 3: N concurrent requests decode together (continuous batching): every greedy output equals the
+/// output of the same request alone, requests join while others decode (staggered starts, chunked prefill),
+/// a cancelled stream leaves the others intact, and the batch is much faster than one request at a time.
+#[test]
+fn continuous_batching_concurrent_requests() {
+    let mk = || {
+        let mut m = MockLm::toy_chat(0.8);
+        m.cost = MockCost { forward: Duration::from_millis(15), per_token: Duration::from_micros(200), mtp: Duration::from_millis(1) };
+        Box::new(m) as Box<dyn SpecLm>
+    };
+    let prompts: Vec<String> = (0..6).map(|i| format!("Request number {i} says hello and {}", "more ".repeat(i * 3))).collect();
+    let body = |p: &str| json!({"prompt": p, "max_tokens": 40, "temperature": 0, "ignore_eos": true, "speculative": false});
+    // reference: one at a time (max_batch 1)
+    let solo = start_cfg(mk(), EngineConfig { max_queue: 16, default_max_tokens: 512, max_batch: 1, ..Default::default() });
+    let t = Instant::now();
+    let want: Vec<String> = prompts.iter().map(|p| {
+        let (st, v) = post(solo.addr, "/v1/completions", body(p));
+        assert_eq!(st, 200, "{v}");
+        v["choices"][0]["text"].as_str().unwrap().to_string()
+    }).collect();
+    let t_solo = t.elapsed().as_secs_f64();
+    // batched: staggered concurrent requests + one stream that is cancelled early
+    let srv = start_cfg(mk(), EngineConfig { max_queue: 16, default_max_tokens: 512, max_batch: 8, prefill_chunk: 64, ..Default::default() });
+    let addr = srv.addr;
+    let cancel_body = chat_body(json!({"stream": true, "max_tokens": 5000, "ignore_eos": true}));
+    let mut cs = send(addr, "POST", "/v1/chat/completions", Some(&cancel_body));
+    let t = Instant::now();
+    let hs: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let b = body(p);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30 * i as u64));
+                post(addr, "/v1/completions", b)
+            })
+        })
+        .collect();
+    let mut buf = vec![0u8; 4096];
+    let mut got = 0;
+    while got < 3 {
+        let n = cs.read(&mut buf).unwrap();
+        assert!(n > 0);
+        got += String::from_utf8_lossy(&buf[..n]).matches("data:").count();
+    }
+    drop(cs);
+    for (i, h) in hs.into_iter().enumerate() {
+        let (st, v) = h.join().unwrap();
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], 40);
+        assert_eq!(v["choices"][0]["text"].as_str().unwrap(), want[i], "request {i} differs from its solo output");
+    }
+    let t_batch = t.elapsed().as_secs_f64();
+    let m = http(addr, "GET", "/metrics", None).body;
+    let cancelled = m.lines().find(|l| l.starts_with("moe_requests_cancelled_total")).unwrap().to_string();
+    eprintln!("[e2e] 6 requests x 40 tokens: one at a time {t_solo:.2}s, continuous batching {t_batch:.2}s; {cancelled}");
+    assert!(!cancelled.ends_with(" 0"), "{cancelled}");
+    assert!(t_batch < 0.6 * t_solo, "batching gave no speed-up: {t_batch:.2}s vs {t_solo:.2}s");
 }

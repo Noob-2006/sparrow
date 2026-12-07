@@ -339,11 +339,9 @@ MC_EXPORT void moe_core_ple_gate(const bf16* keyn, const bf16* qn, const float* 
 // Reads the state of length L (zeros if zero_init), writes states for lengths L+T-keep+1 .. L+T.
 // out f32 [T, C] = act( sum_k w[c,k] * xe(t - (K-1-k)*dil) )   with xe = [state, x]
 #define CONV_MAX_SL 16
-__global__ void conv1d_kernel(const float* __restrict__ x, int ldx, int T, int C, const bf16* __restrict__ w, int K,
+__device__ __forceinline__ void conv1d_body(const float* __restrict__ x, int ldx, int T, int C, const bf16* __restrict__ w, int K,
                               int dil, float* __restrict__ state, int ring, long long L, int keep, int zero_init,
-                              float* __restrict__ out, int ldo, int act_silu, int round_in,
-                              const long long* __restrict__ dL) {
-    if (dL) L = *dL;
+                              float* __restrict__ out, int ldo, int act_silu, int round_in) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int SL = (K - 1) * dil;
@@ -387,6 +385,30 @@ __global__ void conv1d_kernel(const float* __restrict__ x, int ldx, int T, int C
             so[(size_t)j * C + c] = v;
         }
     }
+}
+__global__ void conv1d_kernel(const float* __restrict__ x, int ldx, int T, int C, const bf16* __restrict__ w, int K,
+                              int dil, float* __restrict__ state, int ring, long long L, int keep, int zero_init,
+                              float* __restrict__ out, int ldo, int act_silu, int round_in,
+                              const long long* __restrict__ dL) {
+    if (dL) L = *dL;
+    conv1d_body(x, ldx, T, C, w, K, dil, state, ring, L, keep, zero_init, out, ldo, act_silu, round_in);
+}
+// Multi-sequence variant (round 3): blockIdx.y = sequence (BatchSeq: rows, position, conv_state + layer_off).
+__global__ void conv1d_batch_kernel(const float* __restrict__ x, int ldx, int C, const bf16* __restrict__ w, int K,
+                                    int dil, const BatchSeq* __restrict__ bd, long long layer_off, int ring,
+                                    float* __restrict__ out, int ldo, int act_silu, int round_in) {
+    const BatchSeq d = bd[blockIdx.y];
+    if (d.t <= 0) return;
+    conv1d_body(x + (size_t)d.row0 * ldx, ldx, d.t, C, w, K, dil, d.conv_state + layer_off, ring, d.L,
+                d.keep < 1 ? 1 : d.keep, d.zero, out + (size_t)d.row0 * ldo, ldo, act_silu, round_in);
+}
+MC_EXPORT void moe_core_conv1d_batch(const float* x, int ldx, int C, const bf16* w, int K, int dil, const void* bd,
+                                     int nseq, long long layer_off, int ring, float* out, int ldo, int act_silu,
+                                     int round_in, cudaStream_t s) {
+    if (nseq <= 0) return;
+    dim3 g(cdiv(C, 128), nseq);
+    conv1d_batch_kernel<<<g, 128, 0, s>>>(x, ldx, C, w, K, dil, (const BatchSeq*)bd, layer_off, ring, out, ldo,
+                                          act_silu, round_in);
 }
 MC_EXPORT void moe_core_conv1d(const float* x, int ldx, int T, int C, const bf16* w, int K, int dil, float* state,
                                int ring, long long L, int keep, int zero_init, float* out, int ldo, int act_silu,

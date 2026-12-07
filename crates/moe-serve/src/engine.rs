@@ -1,13 +1,20 @@
-//! Request scheduler: one engine thread owns the model (single GPU, batch 1), requests are
-//! queued FIFO. Supports cancellation (explicit or client gone), max tokens, stop strings,
-//! stop token ids, speculative decoding per request.
+//! Request scheduler: one engine thread owns the model (single GPU). Round 3: continuous batching:
+//! up to `max_batch` requests are live at once; every iteration admits queued requests (FIFO),
+//! runs one prefill chunk of the oldest prefilling request (whole prompt when nothing is decoding,
+//! `prefill_chunk` tokens otherwise, so running decodes are not stalled for a whole long prompt) and
+//! one decode step for all decoding requests: a single `SpecLm::forward_batch` over their pending
+//! tokens, or (when at most `spec_max_active` requests decode) MTP speculative steps per request.
+//! Supports cancellation (explicit or client gone), max tokens, stop strings, stop token ids,
+//! speculation per request, queue limit (503).
 use crate::metrics::Metrics;
 use crate::output::{Delta, OutputConfig, OutputProcessor};
 use crate::sampler::SamplingParams;
-use crate::spec::{DraftHinter, Generation, SpecConfig, SpecLm};
+use crate::spec::{DraftHinter, Generation, SpecConfig, SpecLm, SpecStats};
 use crate::tokenizer::TextCodec;
 use crate::vision::{MmPrompt, VisionPromptConfig};
 use moe_api::{Hidden, MmInput, Stream, VisionEncoder, VisualEmbeds};
+use moe_api::SeqId;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -73,15 +80,23 @@ pub struct EngineConfig {
     pub default_max_tokens: usize,
     /// Factory for a per-request draft -> expert hinter (None = no hints).
     pub hinter: Option<Arc<dyn Fn() -> Box<dyn DraftHinter> + Send + Sync>>,
+    /// Round 3: most requests live (prefilling or decoding) at once; 1 = the old one-at-a-time scheduler.
+    pub max_batch: usize,
+    /// Round 3: prompt tokens per prefill chunk while other requests are decoding (0 = whole prompt).
+    pub prefill_chunk: usize,
+    /// Round 3: speculative decoding only while at most this many requests decode (else batched plain steps,
+    /// which give more aggregate tokens/s than per-sequence speculation once 2+ sequences share the step).
+    pub spec_max_active: usize,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
-        Self { spec: SpecConfig::default(), max_queue: 64, default_max_tokens: 4096, hinter: None }
+        Self { spec: SpecConfig::default(), max_queue: 64, default_max_tokens: 4096, hinter: None, max_batch: 8, prefill_chunk: 512, spec_max_active: 1 }
     }
 }
 
 struct Job {
+    #[allow(dead_code)]
     id: u64,
     req: GenRequest,
     tx: UnboundedSender<GenEvent>,
@@ -240,6 +255,78 @@ pub fn mm_embed_spans(mm: &MmPrompt, embeds: &[VisualEmbeds], pad_ids: (u32, u32
     Ok(spans)
 }
 
+/// A live request whose prompt is being prefilled (text prompts, possibly in chunks).
+struct Pre {
+    job: Job,
+    seq: SeqId,
+    done: usize,
+    t0: Instant,
+    max_tokens: usize,
+    spec: SpecConfig,
+}
+
+/// A live request that is decoding.
+struct Live {
+    job: Job,
+    g: Option<Generation>,
+    out: OutputProcessor,
+    acc: Delta,
+    completion: usize,
+    max_tokens: usize,
+    ttft: f64,
+    t_dec: Instant,
+    reason: Option<FinishReason>,
+    error: Option<String>,
+}
+
+impl Live {
+    /// Handle one generated token; Some(reason) when the request is finished.
+    fn push(&mut self, t: u32) -> Option<FinishReason> {
+        let req = &self.job.req;
+        self.completion += 1;
+        if !req.ignore_eos && req.stop_token_ids.contains(&t) {
+            return Some(FinishReason::Stop);
+        }
+        let d = self.out.push(t);
+        self.acc.reasoning.push_str(&d.reasoning);
+        self.acc.content.push_str(&d.content);
+        self.acc.tool_calls.extend(d.tool_calls);
+        if self.out.stopped {
+            return Some(FinishReason::Stop);
+        }
+        if self.completion >= self.max_tokens {
+            return Some(FinishReason::Length);
+        }
+        None
+    }
+    fn push_all(&mut self, toks: &[u32]) {
+        for &t in toks {
+            if self.reason.is_some() {
+                break;
+            }
+            self.reason = self.push(t);
+        }
+        if !self.acc.is_empty() {
+            let _ = self.job.tx.send(GenEvent::Delta(std::mem::take(&mut self.acc)));
+        }
+    }
+    fn cancelled(&self) -> bool {
+        self.job.cancel.load(Relaxed) || self.job.tx.is_closed()
+    }
+}
+
+fn panic_msg(p: Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_else(|| "engine panic".into())
+}
+
+/// Run `f`, turning a panic into an error.
+fn guarded<T>(f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => Err(anyhow::anyhow!("engine panic: {}", panic_msg(p))),
+    }
+}
+
 fn engine_loop(
     mut lm: Box<dyn SpecLm>,
     encoder: Option<Box<dyn VisionEncoder>>,
@@ -249,125 +336,310 @@ fn engine_loop(
     metrics: Arc<Metrics>,
 ) {
     let mut vis = VisionRt { encoder, stream: None };
-    while let Ok(job) = rx.recv() {
-        metrics.queue_depth.fetch_sub(1, Relaxed);
-        if job.cancel.load(Relaxed) || job.tx.is_closed() {
-            metrics.requests_cancelled.fetch_add(1, Relaxed);
-            continue;
+    let max_batch = cfg.max_batch.max(1);
+    let mut waiting: VecDeque<Job> = VecDeque::new();
+    let mut pre: VecDeque<Pre> = VecDeque::new();
+    let mut live: Vec<Live> = Vec::new();
+    let lm = lm.as_mut();
+    // MOE_SERVE_DEBUG=1: every 32 batched steps, print where the loop time goes
+    let dbg = std::env::var("MOE_SERVE_DEBUG").is_ok_and(|v| v != "0");
+    let (mut d_steps, mut d_rows, mut d_fwd, mut d_apply, mut d_loop) = (0usize, 0usize, 0f64, 0f64, 0f64);
+    let mut d_t = std::time::Instant::now();
+    loop {
+        if dbg && d_steps >= 32 {
+            eprintln!(
+                "[serve] {d_steps} batched steps, {:.1} rows/step: loop {:.1} ms/step = forward_batch {:.1} + apply rows {:.1} + rest {:.1}",
+                d_rows as f64 / d_steps as f64,
+                1e3 * d_loop / d_steps as f64,
+                1e3 * d_fwd / d_steps as f64,
+                1e3 * d_apply / d_steps as f64,
+                1e3 * (d_loop - d_fwd - d_apply) / d_steps as f64
+            );
+            (d_steps, d_rows, d_fwd, d_apply, d_loop) = (0, 0, 0.0, 0.0, 0.0);
         }
-        metrics.active.fetch_add(1, Relaxed);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(lm.as_mut(), &mut vis, &job, &codec, &cfg, &metrics)));
-        metrics.active.fetch_sub(1, Relaxed);
-        match r {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                metrics.requests_failed.fetch_add(1, Relaxed);
-                let _ = job.tx.send(GenEvent::Error(format!("{e:#}")));
+        if dbg {
+            d_loop += d_t.elapsed().as_secs_f64();
+            d_t = std::time::Instant::now();
+        }
+        // ---- intake
+        if waiting.is_empty() && pre.is_empty() && live.is_empty() {
+            match rx.recv() {
+                Ok(j) => waiting.push_back(j),
+                Err(_) => break,
             }
-            Err(_) => {
-                metrics.requests_failed.fetch_add(1, Relaxed);
-                let _ = job.tx.send(GenEvent::Error(format!("engine panic in request {}", job.id)));
+        }
+        while let Ok(j) = rx.try_recv() {
+            waiting.push_back(j);
+        }
+        waiting.retain(|j| {
+            if j.cancel.load(Relaxed) || j.tx.is_closed() {
+                metrics.queue_depth.fetch_sub(1, Relaxed);
+                metrics.requests_cancelled.fetch_add(1, Relaxed);
+                false
+            } else {
+                true
+            }
+        });
+        // ---- admission
+        while live.len() + pre.len() < max_batch
+            && let Some(job) = waiting.pop_front()
+        {
+            metrics.queue_depth.fetch_sub(1, Relaxed);
+            metrics.active.fetch_add(1, Relaxed);
+            match guarded(|| admit(lm, &mut vis, job, &codec, &cfg, &metrics)) {
+                Ok(Admitted::Pre(p)) => pre.push_back(p),
+                Ok(Admitted::Live(l)) => {
+                    for o in live.iter_mut() {
+                        if let Some(g) = o.g.as_mut() {
+                            g.invalidate_hidden();
+                        }
+                    }
+                    live.push(l)
+                }
+                Ok(Admitted::Failed) => {
+                    metrics.active.fetch_sub(1, Relaxed);
+                }
+                Err(e) => {
+                    // admit() reports its own errors; this is a panic
+                    metrics.active.fetch_sub(1, Relaxed);
+                    metrics.requests_failed.fetch_add(1, Relaxed);
+                    eprintln!("[moe-serve] {e:#}");
+                }
+            }
+        }
+        // ---- one prefill chunk
+        if let Some(mut p) = pre.pop_front() {
+            if p.job.cancel.load(Relaxed) || p.job.tx.is_closed() {
+                lm.free_seq(p.seq);
+                metrics.active.fetch_sub(1, Relaxed);
+                metrics.requests_cancelled.fetch_add(1, Relaxed);
+            } else {
+                let n = p.job.req.prompt.len();
+                let chunk = if live.is_empty() || cfg.prefill_chunk == 0 { n - p.done } else { cfg.prefill_chunk.min(n - p.done) };
+                let r = guarded(|| lm.forward(p.seq, &p.job.req.prompt[p.done..p.done + chunk], false));
+                for o in live.iter_mut() {
+                    if let Some(g) = o.g.as_mut() {
+                        g.invalidate_hidden();
+                    }
+                }
+                match r {
+                    Err(e) => {
+                        lm.free_seq(p.seq);
+                        metrics.active.fetch_sub(1, Relaxed);
+                        metrics.requests_failed.fetch_add(1, Relaxed);
+                        let _ = p.job.tx.send(GenEvent::Error(format!("{e:#}")));
+                    }
+                    Ok(out) => {
+                        p.done += chunk;
+                        if p.done < n {
+                            pre.push_front(p);
+                        } else {
+                            let hinter = cfg.hinter.as_ref().map(|f| f());
+                            match Generation::from_prefilled(lm, p.seq, &p.job.req.prompt, &out, p.job.req.params.clone(), p.spec.clone(), hinter) {
+                                Err(e) => {
+                                    lm.free_seq(p.seq);
+                                    metrics.active.fetch_sub(1, Relaxed);
+                                    metrics.requests_failed.fetch_add(1, Relaxed);
+                                    let _ = p.job.tx.send(GenEvent::Error(format!("{e:#}")));
+                                }
+                                Ok((g, first)) => {
+                                    let ttft = p.t0.elapsed().as_secs_f64();
+                                    metrics.record_ttft(ttft, ttft);
+                                    let out = OutputProcessor::new(codec.clone(), p.job.req.output.clone());
+                                    let mut l = Live { job: p.job, g: Some(g), out, acc: Delta::default(), completion: 0, max_tokens: p.max_tokens, ttft, t_dec: Instant::now(), reason: None, error: None };
+                                    l.push_all(&[first]);
+                                    live.push(l);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // ---- one decode step for every decoding request
+        for l in live.iter_mut() {
+            if l.reason.is_none() && l.cancelled() {
+                l.reason = Some(FinishReason::Cancelled);
+            }
+        }
+        let idx: Vec<usize> = (0..live.len()).filter(|&i| live[i].reason.is_none() && live[i].error.is_none()).collect();
+        if !idx.is_empty() {
+            let spec_ok = idx.len() <= cfg.spec_max_active.max(1);
+            let any_spec = spec_ok && idx.iter().any(|&i| live[i].g.as_ref().unwrap().wants_spec(live[i].max_tokens - live[i].completion));
+            if idx.len() == 1 || any_spec {
+                // per-request steps (speculative where enabled)
+                for &i in &idx {
+                    let l = &mut live[i];
+                    let budget = l.max_tokens - l.completion;
+                    let g = l.g.as_mut().unwrap();
+                    match guarded(|| g.step(lm, budget)) {
+                        Ok(toks) => l.push_all(&toks),
+                        Err(e) => l.error = Some(format!("{e:#}")),
+                    }
+                }
+                if idx.len() > 1 {
+                    for &i in &idx {
+                        if let Some(g) = live[i].g.as_mut() {
+                            g.invalidate_hidden();
+                        }
+                    }
+                }
+            } else {
+                let cap = lm.max_batch_rows().max(1);
+                for group in idx.chunks(cap) {
+                    let toks: Vec<u32> = group.iter().map(|&i| live[i].g.as_ref().unwrap().pending()).collect();
+                    let items: Vec<(SeqId, &[u32])> = group.iter().zip(&toks).map(|(&i, t)| (live[i].g.as_ref().unwrap().seq, std::slice::from_ref(t))).collect();
+                    let need_logits = group.iter().any(|&i| !live[i].g.as_ref().unwrap().argmax_only());
+                    let tf = std::time::Instant::now();
+                    let res = guarded(|| lm.forward_batch(&items, need_logits));
+                    if dbg {
+                        d_fwd += tf.elapsed().as_secs_f64();
+                        d_steps += 1;
+                        d_rows += items.len();
+                    }
+                    let ta = std::time::Instant::now();
+                    match res {
+                        Err(e) => {
+                            let m = format!("{e:#}");
+                            for &i in group {
+                                live[i].error = Some(m.clone());
+                            }
+                        }
+                        Ok(b) => {
+                            let v = if b.rows.is_empty() { 0 } else { b.logits.len() / b.rows.iter().map(|r| r.1).sum::<usize>().max(1) };
+                            for (k, &i) in group.iter().enumerate() {
+                                let (r0, _) = b.rows[k];
+                                let row = (!b.logits.is_empty()).then(|| &b.logits[r0 * v..(r0 + 1) * v]);
+                                let am = b.argmax.get(r0).copied();
+                                let h = b.hidden.get(k).copied().flatten();
+                                let l = &mut live[i];
+                                match l.g.as_mut().unwrap().apply_batch_row(row, am, h) {
+                                    Ok(t) => l.push_all(&[t]),
+                                    Err(e) => l.error = Some(format!("{e:#}")),
+                                }
+                            }
+                        }
+                    }
+                    if dbg {
+                        d_apply += ta.elapsed().as_secs_f64();
+                    }
+                }
+            }
+        }
+        // ---- finish
+        let mut i = 0;
+        while i < live.len() {
+            if live[i].reason.is_some() || live[i].error.is_some() {
+                let l = live.swap_remove(i);
+                finish_live(lm, l, &metrics);
+            } else {
+                i += 1;
             }
         }
     }
 }
 
-fn run_job(lm: &mut dyn SpecLm, vis: &mut VisionRt, job: &Job, codec: &Arc<dyn TextCodec>, cfg: &EngineConfig, metrics: &Metrics) -> anyhow::Result<()> {
+enum Admitted {
+    Pre(Pre),
+    Live(Live),
+    Failed,
+}
+
+/// Validate a request and start it: text prompts become a `Pre` (prefilled by the loop), multimodal
+/// prompts are encoded and prefilled at once.
+fn admit(lm: &mut dyn SpecLm, vis: &mut VisionRt, job: Job, codec: &Arc<dyn TextCodec>, cfg: &EngineConfig, metrics: &Metrics) -> anyhow::Result<Admitted> {
     let req = &job.req;
     let max_ctx = lm.config().max_position_embeddings;
+    let fail = |job: &Job, m: String| {
+        metrics.requests_failed.fetch_add(1, Relaxed);
+        let _ = job.tx.send(GenEvent::Error(m));
+    };
+    if req.prompt.is_empty() {
+        fail(&job, "empty prompt".into());
+        return Ok(Admitted::Failed);
+    }
     if req.prompt.len() >= max_ctx {
-        anyhow::bail!("prompt has {} tokens, context limit is {max_ctx}", req.prompt.len());
+        fail(&job, format!("prompt has {} tokens, context limit is {max_ctx}", req.prompt.len()));
+        return Ok(Admitted::Failed);
     }
     let max_tokens = req.max_tokens.min(max_ctx - req.prompt.len()).max(1);
     let mut spec = cfg.spec.clone();
     if let Some(s) = req.speculative {
         spec.enabled = s;
     }
-    let hinter = cfg.hinter.as_ref().map(|f| f());
     metrics.prompt_tokens_total.fetch_add(req.prompt.len() as u64, Relaxed);
     let t0 = Instant::now();
-    let (mut g, first) = match &req.mm {
-        None => Generation::start(lm, &req.prompt, req.params.clone(), spec, hinter)?,
+    match &req.mm {
+        None => match lm.new_seq() {
+            Ok(seq) => {
+                // a cached prefix (engine --adopt-prefix) is skipped when the prompt extends it
+                let done = match lm.take_prefix(seq) {
+                    Some(p) if req.prompt.len() > p.len() && req.prompt[..p.len()] == p[..] => p.len(),
+                    Some(p) => {
+                        lm.free_seq(seq);
+                        fail(&job, format!("this server serves prompts that extend its cached {}-token prefix only", p.len()));
+                        return Ok(Admitted::Failed);
+                    }
+                    None => 0,
+                };
+                Ok(Admitted::Pre(Pre { job, seq, done, t0, max_tokens, spec }))
+            }
+            Err(e) => {
+                fail(&job, format!("{e:#}"));
+                Ok(Admitted::Failed)
+            }
+        },
         Some(mm) => {
-            if mm.tokens != req.prompt {
-                anyhow::bail!("GenRequest.prompt must equal mm.tokens");
-            }
-            let embeds = vis.encode(mm)?;
-            let pad_ids = (
-                codec.token_id(crate::vision::IMAGE_PAD).unwrap_or(u32::MAX),
-                codec.token_id(crate::vision::VIDEO_PAD).unwrap_or(u32::MAX),
-            );
-            let spans = mm_embed_spans(mm, &embeds, pad_ids, lm.config().hidden_size)?;
-            let input = MmInput { tokens: &mm.tokens, embeds: spans, rope_pos: Some(&mm.rope_pos) };
-            let r = Generation::start_mm(lm, &input, mm.rope_delta, req.params.clone(), spec, hinter)?;
-            drop(embeds); // forward_mm has returned (host logits): the device rows are no longer read
-            r
-        }
-    };
-    let ttft = t0.elapsed().as_secs_f64();
-    metrics.record_ttft(ttft, ttft);
-    let t_dec = Instant::now();
-    let mut out = OutputProcessor::new(codec.clone(), req.output.clone());
-    let mut completion = 0usize;
-    let mut reason: Option<FinishReason> = None;
-
-    // deltas of all tokens produced by one (speculative) step are coalesced into one event
-    let mut acc = Delta::default();
-    let flush = |acc: &mut Delta| {
-        if !acc.is_empty() {
-            let _ = job.tx.send(GenEvent::Delta(std::mem::take(acc)));
-        }
-    };
-    let handle = |t: u32, completion: &mut usize, out: &mut OutputProcessor, acc: &mut Delta| -> Option<FinishReason> {
-        *completion += 1;
-        if !req.ignore_eos && req.stop_token_ids.contains(&t) {
-            return Some(FinishReason::Stop);
-        }
-        let d = out.push(t);
-        acc.reasoning.push_str(&d.reasoning);
-        acc.content.push_str(&d.content);
-        acc.tool_calls.extend(d.tool_calls);
-        if out.stopped {
-            return Some(FinishReason::Stop);
-        }
-        if *completion >= max_tokens {
-            return Some(FinishReason::Length);
-        }
-        None
-    };
-
-    let res: anyhow::Result<()> = (|| {
-        reason = handle(first, &mut completion, &mut out, &mut acc);
-        flush(&mut acc);
-        while reason.is_none() {
-            if job.cancel.load(Relaxed) || job.tx.is_closed() {
-                reason = Some(FinishReason::Cancelled);
-                break;
-            }
-            let toks = g.step(lm, max_tokens - completion)?;
-            for t in toks {
-                reason = handle(t, &mut completion, &mut out, &mut acc);
-                if reason.is_some() {
-                    break;
+            let hinter = cfg.hinter.as_ref().map(|f| f());
+            let r: anyhow::Result<(Generation, u32)> = (|| {
+                if mm.tokens != req.prompt {
+                    anyhow::bail!("GenRequest.prompt must equal mm.tokens");
+                }
+                let embeds = vis.encode(mm)?;
+                let pad_ids = (codec.token_id(crate::vision::IMAGE_PAD).unwrap_or(u32::MAX), codec.token_id(crate::vision::VIDEO_PAD).unwrap_or(u32::MAX));
+                let spans = mm_embed_spans(mm, &embeds, pad_ids, lm.config().hidden_size)?;
+                let input = MmInput { tokens: &mm.tokens, embeds: spans, rope_pos: Some(&mm.rope_pos) };
+                let r = Generation::start_mm(lm, &input, mm.rope_delta, req.params.clone(), spec, hinter)?;
+                drop(embeds); // forward_mm has returned (host logits): the device rows are no longer read
+                Ok(r)
+            })();
+            match r {
+                Err(e) => {
+                    fail(&job, format!("{e:#}"));
+                    Ok(Admitted::Failed)
+                }
+                Ok((g, first)) => {
+                    let ttft = t0.elapsed().as_secs_f64();
+                    metrics.record_ttft(ttft, ttft);
+                    let out = OutputProcessor::new(codec.clone(), req.output.clone());
+                    let mut l = Live { job, g: Some(g), out, acc: Delta::default(), completion: 0, max_tokens, ttft, t_dec: Instant::now(), reason: None, error: None };
+                    l.push_all(&[first]);
+                    Ok(Admitted::Live(l))
                 }
             }
-            flush(&mut acc);
         }
-        Ok(())
-    })();
-    let decode_s = t_dec.elapsed().as_secs_f64();
-    let stats = g.finish(lm);
-    res?;
-    let mut reason = reason.unwrap();
-    let d = out.finish();
-    if !d.is_empty() {
-        let _ = job.tx.send(GenEvent::Delta(d));
     }
-    if reason == FinishReason::Stop && out.n_tool_calls > 0 {
+}
+
+fn finish_live(lm: &mut dyn SpecLm, mut l: Live, metrics: &Metrics) {
+    let decode_s = l.t_dec.elapsed().as_secs_f64();
+    let stats: SpecStats = l.g.take().map(|g| g.finish(lm)).unwrap_or_default();
+    metrics.active.fetch_sub(1, Relaxed);
+    if let Some(e) = l.error.take() {
+        metrics.requests_failed.fetch_add(1, Relaxed);
+        let _ = l.job.tx.send(GenEvent::Error(e));
+        return;
+    }
+    let mut reason = l.reason.unwrap();
+    let d = l.out.finish();
+    if !d.is_empty() {
+        let _ = l.job.tx.send(GenEvent::Delta(d));
+    }
+    if reason == FinishReason::Stop && l.out.n_tool_calls > 0 {
         reason = FinishReason::ToolCalls;
     }
-    metrics.generated_tokens_total.fetch_add(completion as u64, Relaxed);
-    metrics.record_finished(decode_s, completion.saturating_sub(1) as u64, &stats);
+    metrics.generated_tokens_total.fetch_add(l.completion as u64, Relaxed);
+    metrics.record_finished(decode_s, l.completion.saturating_sub(1) as u64, &stats);
     if reason == FinishReason::Cancelled {
         metrics.requests_cancelled.fetch_add(1, Relaxed);
     } else {
@@ -375,13 +647,12 @@ fn run_job(lm: &mut dyn SpecLm, vis: &mut VisionRt, job: &Job, codec: &Arc<dyn T
     }
     let fin = Finish {
         reason,
-        prompt_tokens: req.prompt.len(),
-        completion_tokens: completion,
-        ttft_s: ttft,
-        decode_tps: if decode_s > 0.0 { completion.saturating_sub(1) as f64 / decode_s } else { 0.0 },
+        prompt_tokens: l.job.req.prompt.len(),
+        completion_tokens: l.completion,
+        ttft_s: l.ttft,
+        decode_tps: if decode_s > 0.0 { l.completion.saturating_sub(1) as f64 / decode_s } else { 0.0 },
         acceptance_rate: stats.acceptance_rate(),
         forwards: stats.forwards,
     };
-    let _ = job.tx.send(GenEvent::Done(fin));
-    Ok(())
+    let _ = l.job.tx.send(GenEvent::Done(fin));
 }

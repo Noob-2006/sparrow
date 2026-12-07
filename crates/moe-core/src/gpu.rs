@@ -413,6 +413,50 @@ pub fn conv1d(a: &ConvArgs, s: &Stream) -> Result<()> {
     Ok(())
 }
 
+/// Round 3 multi-sequence decode: one sequence of a batched step (mirrors `BatchSeq` in cuda/common.cuh).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct BatchSeq {
+    /// sequence length before this step (position of the sequence's first row)
+    pub l: i64,
+    /// device pointer: the sequence's DeltaNet state rings (all linear layers)
+    pub dn_state: u64,
+    /// device pointer: the sequence's conv state rings (all linear layers)
+    pub conv_state: u64,
+    pub row0: i32,
+    pub t: i32,
+    pub keep: i32,
+    pub zero: i32,
+}
+
+pub fn batch_seq_layout_ok() -> bool {
+    unsafe { ffi::moe_core_batch_seq_size() as usize == std::mem::size_of::<BatchSeq>() }
+}
+
+/// Causal conv1d over several sequences: `bd` = device [nseq] BatchSeq, state = conv_state + layer_off floats.
+pub fn conv1d_batch(x: DevPtr, ldx: usize, c: usize, w: DevPtr, k: usize, dil: usize, bd: DevPtr, nseq: usize, layer_off: usize, ring: usize, out: DevPtr, ldo: usize, silu: bool, round_in: bool, s: &Stream) -> Result<()> {
+    if (k - 1) * dil > 16 || k > 8 {
+        bail!("conv1d: state too long");
+    }
+    unsafe { ffi::moe_core_conv1d_batch(cp(x), ldx as i32, c as i32, cp(w), k as i32, dil as i32, cp(bd), nseq as i32, layer_off as i64, ring as i32, p(out), ldo as i32, silu as i32, round_in as i32, s.raw()) };
+    last_error("conv1d_batch")?;
+    Ok(())
+}
+
+/// Gated DeltaNet scan over several sequences (`ScanArgs` fields x/ldx/key_dim/a/b/ldab/a_log/dt_bias/out/ldo/
+/// nk/nv/dk/dv are used; per-sequence rows, positions and states come from `bd`, state = dn_state + layer_off).
+pub fn deltanet_scan_batch(a: &ScanArgs, bd: DevPtr, nseq: usize, layer_off: usize, s: &Stream) -> Result<()> {
+    if a.dv < 32 || a.dv > 1024 || a.nv % a.nk != 0 {
+        bail!("deltanet_scan: unsupported dims dv={} nk={} nv={}", a.dv, a.nk, a.nv);
+    }
+    let r = unsafe { ffi::moe_core_deltanet_scan_batch(cp(a.x), a.ldx as i32, a.key_dim as i32, cp(a.a), cp(a.b), a.ldab as i32, cp(a.a_log), cp(a.dt_bias), cp(bd), nseq as i32, layer_off as i64, a.ring as i32, p(a.out), a.ldo as i32, a.nk as i32, a.nv as i32, a.dk as i32, a.dv as i32, s.raw()) };
+    last_error("deltanet_scan_batch")?;
+    if r != 0 {
+        bail!("deltanet_scan_batch: unsupported dk {}", a.dk);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub struct ScanArgs {
     pub x: DevPtr,

@@ -286,6 +286,10 @@ unsafe extern "C" {
         dl: *const i64,
         s: cudaStream_t,
     ) -> i32;
+    // round 3: multi-sequence decode (BatchSeq descriptors on the device)
+    pub fn moe_core_batch_seq_size() -> i32;
+    pub fn moe_core_conv1d_batch(x: *const f32, ldx: i32, c: i32, w: *const Bf, k: i32, dil: i32, bd: *const std::ffi::c_void, nseq: i32, layer_off: i64, ring: i32, out: *mut f32, ldo: i32, act_silu: i32, round_in: i32, s: cudaStream_t);
+    pub fn moe_core_deltanet_scan_batch(x: *const f32, ldx: i32, key_dim: i32, a: *const f32, b: *const f32, ldab: i32, a_log: *const f32, dt_bias: *const f32, bd: *const std::ffi::c_void, nseq: i32, layer_off: i64, ring: i32, out: *mut f32, ldo: i32, nk: i32, nv: i32, dk: i32, dv: i32, s: cudaStream_t) -> i32;
     pub fn moe_core_attn_prep(
         qg: *const f32,
         ldqg: i32,

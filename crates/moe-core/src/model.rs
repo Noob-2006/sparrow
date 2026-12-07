@@ -55,11 +55,14 @@ pub struct ModelOptions {
     /// Round 2e: decode (fused, T <= 8) MoE via `MoeLayer::device_dispatch` when the layer supports it: the
     /// routed experts are dispatched on the device (residency table lookup), no per-layer host round trip.
     pub dev_moe: bool,
+    /// multi-sequence steps also run the MTP shadow pass (keeps every sequence ready to draft); false skips it and
+    /// the batched sequences stop drafting (MTP state is not caught up later)
+    pub batch_mtp: bool,
 }
 
 impl Default for ModelOptions {
     fn default() -> Self {
-        Self { dense: DenseFormat::Fp8, lm_head: DenseFormat::Fp8, chunk: 256, state_ring: 4, naive_slots: 32, mtp: true, router_bf16: true, seed: 1234, fused: true, graphs: true, prefill_min: 64, prefill_chunk: 8192, prefill_fp8: true, chunked_deltanet: true, dev_moe: true }
+        Self { dense: DenseFormat::Fp8, lm_head: DenseFormat::Fp8, chunk: 256, state_ring: 4, naive_slots: 32, mtp: true, router_bf16: true, seed: 1234, fused: true, graphs: true, prefill_min: 64, prefill_chunk: 8192, prefill_fp8: true, chunked_deltanet: true, dev_moe: true, batch_mtp: true }
     }
 }
 
@@ -246,6 +249,13 @@ impl Weights {
 
 // ------------------------------------------------------------------ per-sequence state
 
+/// Solo-decode graph key part for a sequence: a captured DeltaNet segment bakes in both state rings, so key on
+/// both addresses (a freed and re-created sequence can get the same conv ring back but a different state ring).
+fn graph_seq_key(st: &SeqState) -> usize {
+    st.dn_conv.as_ref().map_or(0, |b| b.ptr().as_ptr::<u8>() as usize)
+        ^ st.dn_state.as_ref().map_or(0, |b| b.ptr().as_ptr::<u8>() as usize).rotate_left(29)
+}
+
 struct SeqState {
     tokens: Vec<u32>,
     attn_seq: SeqId,
@@ -336,7 +346,7 @@ struct Ws {
     hid_out: Scratch,
 }
 
-const LOGIT_ROWS: usize = 4;
+const LOGIT_ROWS: usize = 8;
 
 struct Dims {
     h: usize,
@@ -494,6 +504,60 @@ struct Engine {
     draft_rows: usize,
     /// pruned draft head with context tokens (`set_draft_vocab`): token ids scored by greedy drafts
     draft: Option<DraftVocab>,
+    /// round 3 multi-sequence decode: sequences of the current batched step (empty = single-sequence pass)
+    brows: Vec<BRow>,
+    /// device BatchSeq descriptors of the current batched step + pinned staging
+    bd: DeviceBuffer,
+    pin_bd: PinnedBuffer,
+    /// row-layout signature of the batched step (graph key) and whether its layers may be graph-replayed
+    bsig: usize,
+    bgraph: bool,
+    /// n-gram rows of the batched step, one pending fetch per sequence (started before the layer loop)
+    ple_pending: Vec<Box<dyn moe_api::Pending<moe_api::NgramRows>>>,
+}
+
+/// One sequence of a batched decode step (copied scalars; the layer code cannot borrow the SeqStates).
+#[derive(Clone, Copy)]
+struct BRow {
+    attn_seq: SeqId,
+    pos0: usize,
+    t: usize,
+    row0: usize,
+    keep: usize,
+    rope_delta: i64,
+    ple_conv: DevPtr,
+}
+
+/// Maximum sequences (and rows) of one batched decode step (device expert dispatch and the GEMV kernels
+/// handle up to 8 rows).
+pub const MAX_BATCH_ROWS: usize = 8;
+
+/// One sequence of `Qwen4Model::forward_batch`.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchItem<'a> {
+    pub seq: SeqId,
+    pub tokens: &'a [u32],
+}
+
+/// What `forward_batch` returns per row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchOutMode {
+    /// device argmax of every row (4 bytes per row to the host)
+    Argmax,
+    /// f32 logits of every row
+    Logits,
+}
+
+/// Result of `Qwen4Model::forward_batch`.
+pub struct BatchOut {
+    /// (first row, rows) of each item, in item order
+    pub rows: Vec<(usize, usize)>,
+    /// argmax per row (Argmax mode)
+    pub argmax: Vec<u32>,
+    /// logits [rows, vocab] (Logits mode)
+    pub logits: Vec<f32>,
+    /// pre-mixer hidden streams of every row, bf16 [rows, HS] (valid until the next forward)
+    pub hidden: Hidden,
 }
 
 /// Draft vocabulary of the pruned MTP head: ids [0, base) plus every token id seen in a forward (prompt and
@@ -619,6 +683,36 @@ impl Engine {
         }
         let ring = self.opts.state_ring;
         let sl = (d.conv_k - 1) * d.conv_dim;
+        let slot = d.nv * d.dk * d.dv;
+        if !self.brows.is_empty() {
+            // multi-sequence step: per-sequence rows / positions / state rings from the BatchSeq table
+            let nb = self.brows.len();
+            gpu::conv1d_batch(ws.qkv.ptr(), d.conv_dim, d.conv_dim, w.conv_w.ptr(), d.conv_k, 1, self.bd.ptr(), nb, li * ring * sl, ring, ws.convo.ptr(), d.conv_dim, true, true, s)?;
+            let a = ScanArgs {
+                x: ws.convo.ptr(),
+                ldx: d.conv_dim,
+                key_dim: d.key_dim,
+                a: ws.a.ptr(),
+                b: ws.b.ptr(),
+                ldab: d.nv,
+                a_log: w.a_log.ptr(),
+                dt_bias: w.dt_bias.ptr(),
+                state: DevPtr::NULL,
+                ring,
+                l: 0,
+                keep: 1,
+                zero_init: false,
+                out: ws.core.ptr(),
+                ldo: d.value_dim,
+                t,
+                nk: d.nk,
+                nv: d.nv,
+                dk: d.dk,
+                dv: d.dv,
+                dl: None,
+            };
+            gpu::deltanet_scan_batch(&a, self.bd.ptr(), nb, li * ring * slot, s)?;
+        } else {
         let conv_base = st.dn_conv.as_ref().unwrap().ptr().offset(li * ring * sl * 4);
         gpu::conv1d(
             &ConvArgs {
@@ -642,7 +736,6 @@ impl Engine {
             },
             s,
         )?;
-        let slot = d.nv * d.dk * d.dv;
         let st_base = st.dn_state.as_ref().unwrap().ptr().offset(li * ring * slot * 4);
         gpu::deltanet_scan(
             &ScanArgs {
@@ -670,6 +763,7 @@ impl Engine {
             },
             s,
         )?;
+        }
         if self.opts.fused
             && t <= 8
             && gpu::gemv_multi(
@@ -864,6 +958,85 @@ impl Engine {
         Ok(())
     }
 
+    /// PLE over the rows of a multi-sequence step: n-gram rows per sequence (fetches started before the layer
+    /// loop), projections / norms / gate over all rows, the dilated conv per sequence (own state ring).
+    fn ple_batch(&mut self, w: &PleW, pi: usize, x: DevPtr, t: usize) -> Result<()> {
+        let d = &self.d;
+        let s = &self.stream;
+        let ws = &self.ws;
+        let pend = std::mem::take(&mut self.ple_pending);
+        if pend.len() != self.brows.len() {
+            bail!("ple_batch: {} n-gram fetches for {} sequences", pend.len(), self.brows.len());
+        }
+        let rb = d.p * 2;
+        if t * rb > ws.pin_ple_small.len() {
+            bail!("ple_batch: {t} rows do not fit the pinned PLE buffer");
+        }
+        ws.ple_ev.synchronize()?;
+        let pin = unsafe { std::slice::from_raw_parts_mut(ws.pin_ple_small.as_ptr(), t * rb) };
+        for (p, b) in pend.into_iter().zip(self.brows.iter()) {
+            let rows = p.wait()?;
+            if rows.n_tokens != b.t || rows.data.len() != b.t * d.p {
+                bail!("NgramStore returned {} rows / {} values for {} tokens", rows.n_tokens, rows.data.len(), b.t);
+            }
+            let bytes: &[u8] = bytemuck::cast_slice(&rows.data);
+            pin[b.row0 * rb..(b.row0 + b.t) * rb].copy_from_slice(bytes);
+        }
+        gpu::copy_raw(ws.pemb.ptr().as_mut_ptr::<u8>(), ws.pin_ple_small.as_ptr(), t * rb, s)?;
+        ws.ple_ev.record(s)?;
+        gpu::linear(&w.key_proj.lin(), ws.pemb.ptr(), d.p, ws.pkey.ptr(), d.hs, t, false, s)?;
+        gpu::group_norm_f32_to_bf16(ws.pkey.ptr(), t, d.ns, d.h, w.norm_key.ptr(), d.eps, ws.pkeyn.ptr(), s)?;
+        gpu::linear(&w.value_proj.lin(), ws.pemb.ptr(), d.p, ws.pval.ptr(), d.h, t, false, s)?;
+        gpu::group_norm_f32_to_bf16(x, t, d.ns, d.h, w.norm_query.ptr(), d.eps, ws.pqn.ptr(), s)?;
+        gpu::ple_gate(ws.pkeyn.ptr(), ws.pqn.ptr(), ws.pval.ptr(), d.h, d.h, d.ns, t, ws.pgated.ptr(), s)?;
+        gpu::rmsnorm(
+            &NormArgs {
+                in_f: Some(ws.pgated.ptr()),
+                in_b: None,
+                in_stride: d.h,
+                nrows: t * d.ns,
+                d: d.h,
+                w: Some(w.norm_conv.ptr()),
+                wgroups: d.ns,
+                add_one: true,
+                eps: d.eps,
+                out_f: Some(ws.pgvn.ptr()),
+                out_stride_f: d.h,
+                out_b: None,
+                out_stride_b: 0,
+            },
+            s,
+        )?;
+        let ring = self.opts.state_ring;
+        let sl = (d.ple_k - 1) * d.ple_dil * d.hs;
+        for b in &self.brows {
+            gpu::conv1d(
+                &ConvArgs {
+                    x: ws.pgvn.ptr().offset(b.row0 * d.hs * 4),
+                    ldx: d.hs,
+                    t: b.t,
+                    c: d.hs,
+                    w: w.conv_w.ptr(),
+                    k: d.ple_k,
+                    dil: d.ple_dil,
+                    state: b.ple_conv.offset(pi * ring * sl * 4),
+                    ring,
+                    l: b.pos0,
+                    keep: b.keep,
+                    zero_init: b.pos0 == 0,
+                    out: ws.pconv.ptr().offset(b.row0 * d.hs * 4),
+                    ldo: d.hs,
+                    silu: true,
+                    round_in: true,
+                    dl: None,
+                },
+                s,
+            )?;
+        }
+        gpu::add2(x, ws.pgated.ptr(), Some(ws.pconv.ptr()), t * d.hs, s)?;
+        Ok(())
+    }
+
     /// One decoder layer over X = ws.x ([t, HS] f32). `next_norm`: hc_norm weight of the hyper-connection module
     /// that consumes X next (fused into the final inject; None when something else, e.g. PLE, reads X first).
     fn layer(&mut self, lw: &LayerW, st: &SeqState, c: &LayerCtx, next_norm: Option<DevPtr>) -> Result<()> {
@@ -871,17 +1044,36 @@ impl Engine {
         if let Some(p) = &lw.ple {
             let pi = self.ple_index[c.layer].ok_or_else(|| anyhow!("ple index"))?;
             let x = self.ws.x.ptr();
-            self.ple(p, pi, st, x, t, l0, c.keep)?;
+            if self.brows.is_empty() {
+                self.ple(p, pi, st, x, t, l0, c.keep)?;
+            } else {
+                self.ple_batch(p, pi, x, t)?;
+            }
         }
         let graph_ok = self.opts.graphs
             && !self.graphs_broken
-            && self.dl_on
+            && (if self.brows.is_empty() { self.dl_on } else { self.bgraph })
             && self.opts.fused
             && t <= 8
             && lw.ple.is_none()
             && matches!(lw.mixer, Mixer::Linear(_));
         let shared_done = if graph_ok {
-            let key = (c.layer, t, c.keep, st.dn_conv.as_ref().map_or(0, |b| b.ptr().as_ptr::<u8>() as usize), self.xn_ready, self.dev_on);
+            // batched steps: the per-sequence state pointers / positions live in the BatchSeq table, so the
+            // graph depends only on the row layout (bsig); usize::MAX marks the batched variant
+            let key = if self.brows.is_empty() {
+                (
+                    c.layer,
+                    t,
+                    c.keep,
+                    // the graph bakes in both state rings of the sequence: key on both addresses (a freed and
+                    // re-created sequence can get the same conv ring back but a different DeltaNet state ring)
+                    graph_seq_key(st),
+                    self.xn_ready,
+                    self.dev_on,
+                )
+            } else {
+                (c.layer, t, self.bsig, usize::MAX, self.xn_ready, self.dev_on)
+            };
             if let Some((g, sd)) = self.graphs.get(&key) {
                 g.launch(&self.stream)?;
                 self.xn_ready = false;
@@ -943,6 +1135,26 @@ impl Engine {
             Mixer::Linear(dw) => {
                 let li = self.lin_index[c.layer].ok_or_else(|| anyhow!("lin index"))?;
                 self.deltanet(dw, li, st, t, l0, c.keep)?;
+            }
+            Mixer::Full if !self.brows.is_empty() => {
+                // multi-sequence step: each sequence attends over its own KV (rows row0..row0+t)
+                let h = self.d.h;
+                let hids: Vec<Hidden> = self.brows.iter().map(|b| Hidden { ptr: self.ws.mixed.ptr().offset(b.row0 * h * 2), n_tokens: b.t, dim: h }).collect();
+                let mut multi = Vec::with_capacity(self.brows.len());
+                for (i, b) in self.brows.iter().enumerate() {
+                    let out = self.ws.blk_b.ptr().offset(b.row0 * h * 2);
+                    if b.rope_delta != 0 {
+                        let rp: Vec<[i64; 3]> = (0..b.t).map(|j| [(b.pos0 + j) as i64 + b.rope_delta; 3]).collect();
+                        self.attn.forward_mrope(b.attn_seq, c.layer, &hids[i], b.pos0, &rp, out, &self.stream)?;
+                    } else {
+                        multi.push(moe_api::AttnItem { seq: b.attn_seq, x: &hids[i], pos0: b.pos0, out });
+                    }
+                }
+                // all sequences of this layer in one call: the KV backend selects for every sequence first and
+                // synchronizes at most once (instead of once per sequence) when blocks must come from NVMe
+                if !multi.is_empty() {
+                    self.attn.forward_multi(c.layer, &multi, &self.stream)?;
+                }
             }
             Mixer::Full => {
                 let hid = Hidden { ptr: self.ws.mixed.ptr(), n_tokens: t, dim: self.d.h };
@@ -1201,7 +1413,7 @@ impl Qwen4Model {
         }
         Ok(Self {
             w,
-            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None },
+            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
             seqs: HashMap::new(),
             next_seq: 1,
         })
@@ -1373,8 +1585,15 @@ impl Qwen4Model {
     pub fn import_seq(&mut self, attn_seq: SeqId, mtp_seq: Option<SeqId>, blob: &[u8]) -> Result<SeqId> {
         let n = u64::from_le_bytes(blob.get(..8).ok_or_else(|| anyhow!("short state"))?.try_into()?) as usize;
         let h: serde_json::Value = serde_json::from_slice(&blob[8..8 + n])?;
-        if h["magic"] != "MOESEQ1" || h["state_ring"].as_u64() != Some(self.e.opts.state_ring as u64) {
-            bail!("sequence state does not match this model (magic / state_ring)");
+        if h["magic"] != "MOESEQ1" {
+            bail!("sequence state does not match this model (magic)");
+        }
+        // a state saved with another state_ring: only the slot of the current length is needed (rollback
+        // starts at the imported length), so it is moved to the slot this ring uses for that length
+        let file_ring = h["state_ring"].as_u64().unwrap_or(0) as usize;
+        let ring = self.e.opts.state_ring;
+        if file_ring < 2 {
+            bail!("sequence state: bad state_ring {file_ring}");
         }
         let mtp_seq = if self.e.opts.mtp { mtp_seq } else { None };
         let mut st = self.alloc_seq_with(attn_seq, mtp_seq)?;
@@ -1384,12 +1603,24 @@ impl Qwen4Model {
         st.tokens = bytemuck::cast_slice::<u8, u32>(&blob[off..off + ntok * 4]).to_vec();
         off += ntok * 4;
         let s = &self.e.stream;
-        for (b, k) in [(&st.dn_state, "dn"), (&st.dn_conv, "conv"), (&st.ple_conv, "ple")] {
+        for (b, k, units) in [(&st.dn_state, "dn", self.e.n_lin), (&st.dn_conv, "conv", self.e.n_lin), (&st.ple_conv, "ple", self.e.n_ple)] {
             let len = g(k);
             match b {
-                Some(b) if b.len() == len => b.upload(&blob[off..off + len], s)?,
+                Some(b) if file_ring == ring && b.len() == len => b.upload(&blob[off..off + len], s)?,
+                Some(b) if units > 0 && len % (units * file_ring) == 0 && b.len() == len / file_ring * ring => {
+                    // layout [unit][ring slot][slot bytes]; slot of length p = p % ring
+                    let slot = len / (units * file_ring);
+                    let src = &blob[off..off + len];
+                    let mut v = vec![0u8; b.len()];
+                    for u in 0..units {
+                        let from = (u * file_ring + ntok % file_ring) * slot;
+                        let to = (u * ring + ntok % ring) * slot;
+                        v[to..to + slot].copy_from_slice(&src[from..from + slot]);
+                    }
+                    b.upload(&v, s)?;
+                }
                 None if len == 0 => {}
-                _ => bail!("sequence state: {k} size mismatch"),
+                _ => bail!("sequence state: {k} size mismatch (state_ring {file_ring} in the file, {ring} here)"),
             }
             off += len;
         }
@@ -1624,6 +1855,231 @@ impl Qwen4Model {
     }
 }
 
+impl Qwen4Model {
+    /// Device bytes held per sequence by the model itself (DeltaNet + conv + PLE-conv state rings, MTP hidden,
+    /// hidden history); the attention KV is accounted by the `FullAttention` implementation.
+    pub fn seq_state_bytes(&self) -> usize {
+        let d = &self.e.d;
+        let ring = self.e.opts.state_ring;
+        self.e.n_lin * ring * (d.nv * d.dk * d.dv + (d.conv_k - 1) * d.conv_dim) * 4 + self.e.n_ple * ring * (d.ple_k - 1) * d.ple_dil * d.hs * 4 + d.hs * 2 + self.e.opts.chunk * d.hs * 2
+    }
+
+    /// Pre-mixer hidden streams (bf16 [1, HS]) at the last position of `seq` (the MTP input for a draft from
+    /// the sequence's pending token), valid until the sequence's next forward / truncate. None if not available.
+    pub fn seq_hidden(&self, seq: SeqId) -> Option<Hidden> {
+        let st = self.seqs.get(&seq)?;
+        st.prev_valid.then(|| Hidden { ptr: st.prev_h.ptr(), n_tokens: 1, dim: self.e.d.hs })
+    }
+
+    /// Round 3: one decode step over several independent sequences. Item i appends `tokens` (>= 1) to its
+    /// sequence; the rows of all items (<= `MAX_BATCH_ROWS` in total, distinct sequences, each already
+    /// prefilled) run through every dense GEMV, the router and the device expert dispatch together (each weight
+    /// and each distinct expert is read once per step); DeltaNet conv/scan run as one launch over all sequences
+    /// with their own state rings; full attention runs per sequence over its own KV; the MTP shadow pass is
+    /// batched the same way. Results per row, in item order. Each sequence gets the same math as a
+    /// single-sequence `forward` of the same tokens (GEMV rows are independent; expert sums use atomics, so
+    /// only the summation order of the routed experts can differ).
+    pub fn forward_batch(&mut self, items: &[BatchItem<'_>], mode: BatchOutMode) -> Result<BatchOut> {
+        let total: usize = items.iter().map(|i| i.tokens.len()).sum();
+        if items.is_empty() || total == 0 {
+            bail!("forward_batch with no tokens");
+        }
+        if total > MAX_BATCH_ROWS || total > self.e.opts.chunk {
+            bail!("forward_batch: {total} rows > {MAX_BATCH_ROWS}");
+        }
+        if !gpu::batch_seq_layout_ok() {
+            bail!("BatchSeq layout mismatch between Rust and CUDA");
+        }
+        for (i, it) in items.iter().enumerate() {
+            if it.tokens.is_empty() {
+                bail!("forward_batch: item {i} has no tokens");
+            }
+            if items[..i].iter().any(|o| o.seq == it.seq) {
+                bail!("forward_batch: sequence {} appears twice", it.seq);
+            }
+            let st = self.seqs.get(&it.seq).ok_or_else(|| anyhow!("unknown seq {}", it.seq))?;
+            if st.tokens.is_empty() {
+                bail!("forward_batch: sequence {} is empty (prefill it with forward first)", it.seq);
+            }
+        }
+        let ring = self.e.opts.state_ring;
+        let hs = self.e.d.hs;
+        let h = self.e.d.h;
+        // per-sequence rows, descriptors, n-gram fetches
+        let mut starts = Vec::with_capacity(items.len());
+        let mut toks: Vec<u32> = Vec::with_capacity(total);
+        let mut brows = Vec::with_capacity(items.len());
+        let mut descs = Vec::with_capacity(items.len());
+        let mut sig: usize = items.len();
+        let mut pend = Vec::new();
+        let has_ple = self.e.n_ple > 0;
+        for it in items {
+            let st = self.seqs.get_mut(&it.seq).unwrap();
+            let l0 = st.tokens.len();
+            starts.push(l0);
+            st.tokens.extend_from_slice(it.tokens);
+            let t = it.tokens.len();
+            let keep = t.min(ring - 1);
+            brows.push(BRow { attn_seq: st.attn_seq, pos0: l0, t, row0: toks.len(), keep, rope_delta: st.rope_delta, ple_conv: st.ple_conv.as_ref().map_or(DevPtr::NULL, |b| b.ptr()) });
+            descs.push(gpu::BatchSeq {
+                l: l0 as i64,
+                dn_state: st.dn_state.as_ref().map_or(0, |b| b.ptr().as_ptr::<u8>() as u64),
+                conv_state: st.dn_conv.as_ref().map_or(0, |b| b.ptr().as_ptr::<u8>() as u64),
+                row0: toks.len() as i32,
+                t: t as i32,
+                keep: keep as i32,
+                zero: 0,
+            });
+            sig = sig * 64 + t * 4 + keep;
+            toks.extend_from_slice(it.tokens);
+            if has_ple && let Some(ng) = &self.e.ngram {
+                pend.push(ng.fetch(&st.tokens, l0, t));
+            }
+        }
+        self.e.note_draft_tokens(&toks);
+        let t = total;
+        let rollback = |m: &mut Self| {
+            for (it, &l0) in items.iter().zip(&starts) {
+                if let Some(st) = m.seqs.get_mut(&it.seq) {
+                    st.tokens.truncate(l0);
+                    m.e.attn.truncate(st.attn_seq, l0).ok();
+                }
+            }
+            m.e.brows.clear();
+            m.e.ple_pending.clear();
+            m.e.dev_on = false;
+            m.e.argmax_mode = false;
+        };
+        let hid_out = match self.e.ws.hid_out.get(t * hs * 2) {
+            Ok(p) => p,
+            Err(err) => {
+                rollback(self);
+                return Err(err);
+            }
+        };
+        let res: Result<BatchOut> = (|| {
+            let e = &mut self.e;
+            let w = &self.w;
+            e.embed(w, &toks, 0)?; // synchronizes the stream first: the pinned descriptor staging is free
+            let db: &[u8] = bytemuck::cast_slice(&descs);
+            unsafe { std::slice::from_raw_parts_mut(e.pin_bd.as_ptr(), db.len()) }.copy_from_slice(db);
+            gpu::copy_raw(e.bd.ptr().as_mut_ptr::<u8>(), e.pin_bd.as_ptr(), db.len(), &e.stream)?;
+            e.brows = brows;
+            e.bsig = sig;
+            e.bgraph = true;
+            e.ple_pending = pend;
+            let d = &e.d;
+            gpu::embed_streams(e.ws.emb.ptr(), d.h, d.ns, t, e.ws.x.ptr(), &e.stream)?;
+            e.xn_ready = false;
+            e.dl_on = false;
+            e.dev_on = e.opts.dev_moe && e.opts.fused && e.moe.device_capable(t);
+            let nl = e.cfg.num_hidden_layers;
+            let sts: Vec<&SeqState> = items.iter().map(|it| &self.seqs[&it.seq]).collect();
+            for l in 0..nl {
+                let ctx = LayerCtx { layer: l, attn_seq: 0, pos0: 0, t, keep: 1, rope_off: None };
+                let next_norm = if l + 1 < nl {
+                    if w.layers[l + 1].ple.is_none() { Some(w.layers[l + 1].attn_hc.norm.ptr()) } else { None }
+                } else {
+                    Some(w.mixer.norm.ptr())
+                };
+                e.layer(&w.layers[l], sts[0], &ctx, next_norm).with_context(|| format!("layer {l} (batch of {})", items.len()))?;
+            }
+            e.dev_on = false;
+            // hidden streams (bf16) of all rows; per-sequence history copies
+            gpu::f32_to_bf16(e.ws.x.ptr(), hs, hs, t, hid_out, hs, &e.stream)?;
+            for (b, st) in e.brows.iter().zip(&sts) {
+                gpu::copy_raw(st.hist.ptr().as_mut_ptr::<u8>(), hid_out.offset(b.row0 * hs * 2).as_ptr::<u8>(), b.t * hs * 2, &e.stream)?;
+            }
+            e.final_mix(&w.mixer, t)?;
+            let mut logits = Vec::new();
+            e.argmax_out.clear();
+            e.argmax_mode = mode == BatchOutMode::Argmax;
+            let r = e.logits(w, 0..t, &mut logits);
+            e.argmax_mode = false;
+            r?;
+            let argmax = std::mem::take(&mut e.argmax_out);
+            // MTP shadow pass, batched: pairs (h_p, tok_{p+1}) for p in [l0-1, l0+t-2] of every sequence
+            let mut mtp_ok: Vec<bool> = sts.iter().map(|st| st.mtp_ok && e.opts.batch_mtp).collect();
+            if e.opts.mtp {
+                let mut rows_in = 0usize;
+                let mut mtoks: Vec<u32> = Vec::new();
+                let mut segs: Vec<(SeqId, usize, usize, usize, i64)> = Vec::new(); // (mtp seq, start, row0, n, rope delta)
+                for (i, (b, st)) in e.brows.iter().zip(&sts).enumerate() {
+                    if !mtp_ok[i] {
+                        continue;
+                    }
+                    let mseq = st.mtp_seq.unwrap();
+                    let start = b.pos0 - 1;
+                    if e.attn.seq_len(mseq) < start || !st.prev_valid {
+                        mtp_ok[i] = false;
+                        continue;
+                    }
+                    e.attn.truncate(mseq, start)?;
+                    let n = b.t; // prev_h + rows 0..t-1 of this step
+                    gpu::copy_raw(e.ws.mh_in.ptr().offset(rows_in * hs * 2).as_mut_ptr::<u8>(), st.prev_h.ptr().as_ptr::<u8>(), hs * 2, &e.stream)?;
+                    if n > 1 {
+                        gpu::copy_raw(e.ws.mh_in.ptr().offset((rows_in + 1) * hs * 2).as_mut_ptr::<u8>(), hid_out.offset(b.row0 * hs * 2).as_ptr::<u8>(), (n - 1) * hs * 2, &e.stream)?;
+                    }
+                    mtoks.extend_from_slice(&st.tokens[start + 1..start + 1 + n]);
+                    segs.push((mseq, start, rows_in, n, b.rope_delta));
+                    rows_in += n;
+                }
+                if rows_in > 0 {
+                    let m = w.mtp.as_ref().ok_or_else(|| anyhow!("checkpoint has no MTP weights"))?;
+                    e.mtp_input(w, &mtoks)?;
+                    e.xn_ready = false;
+                    e.hc_pre(&m.layer.attn_hc, e.ws.x.ptr(), rows_in)?;
+                    let layer = e.cfg.num_hidden_layers;
+                    let hids: Vec<Hidden> = segs.iter().map(|&(_, _, r0, n, _)| Hidden { ptr: e.ws.mixed.ptr().offset(r0 * h * 2), n_tokens: n, dim: h }).collect();
+                    let mut multi = Vec::with_capacity(segs.len());
+                    for (i, &(mseq, start, r0, n, delta)) in segs.iter().enumerate() {
+                        let out = e.ws.blk_b.ptr().offset(r0 * h * 2);
+                        if delta != 0 {
+                            let rp: Vec<[i64; 3]> = (0..n).map(|j| [(start + j) as i64 + delta; 3]).collect();
+                            e.attn.forward_mrope(mseq, layer, &hids[i], start, &rp, out, &e.stream)?;
+                        } else {
+                            multi.push(moe_api::AttnItem { seq: mseq, x: &hids[i], pos0: start, out });
+                        }
+                    }
+                    if !multi.is_empty() {
+                        e.attn.forward_multi(layer, &multi, &e.stream)?;
+                    }
+                }
+            }
+            e.brows.clear();
+            // per-sequence bookkeeping (as forward_chunk)
+            let rows: Vec<(usize, usize)> = descs.iter().map(|d| (d.row0 as usize, d.t as usize)).collect();
+            for (i, it) in items.iter().enumerate() {
+                let (r0, n) = rows[i];
+                let l0 = starts[i];
+                let st = self.seqs.get_mut(&it.seq).unwrap();
+                st.mtp_ok = mtp_ok[i];
+                st.mtp_chain = 0;
+                let lp = (l0 + n - 1) as i64 + st.rope_delta;
+                st.last_rope = [lp; 3];
+                gpu::copy_raw(st.prev_h.ptr().as_mut_ptr::<u8>(), hid_out.offset((r0 + n - 1) * hs * 2).as_ptr::<u8>(), hs * 2, &self.e.stream)?;
+                st.prev_valid = true;
+                st.hist_start = l0;
+                st.hist_n = n;
+                let keep = n.min(ring - 1);
+                st.valid_min = if n < ring { st.valid_min.max((l0 + n).saturating_sub(ring - 1)) } else { l0 + n - keep };
+            }
+            self.e.stream.synchronize()?;
+            self.e.moe.device_flush()?;
+            Ok(BatchOut { rows, argmax, logits, hidden: Hidden { ptr: hid_out, n_tokens: t, dim: hs } })
+        })();
+        match res {
+            Ok(o) => Ok(o),
+            Err(err) => {
+                let _ = self.e.stream.synchronize();
+                let _ = self.e.moe.device_flush();
+                rollback(self);
+                Err(err)
+            }
+        }
+    }
+}
+
 impl CausalLm for Qwen4Model {
     fn config(&self) -> &TextConfig {
         &self.e.cfg
@@ -1639,6 +2095,11 @@ impl CausalLm for Qwen4Model {
 
     fn free_seq(&mut self, seq: SeqId) {
         if let Some(st) = self.seqs.remove(&seq) {
+            // drop the solo-decode graphs that baked in this sequence's state rings
+            let k = graph_seq_key(&st);
+            if k != 0 {
+                self.e.graphs.retain(|key, _| key.3 != k || key.3 == usize::MAX);
+            }
             self.e.attn.free_seq(st.attn_seq);
             if let Some(m) = st.mtp_seq {
                 self.e.attn.free_seq(m);

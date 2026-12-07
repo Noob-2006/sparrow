@@ -86,6 +86,12 @@ pub struct EngineOptions {
     /// moe-kv idx_rerank: decode rows scan an FP8 copy of the bf16 indexer keys and rescore the candidates in bf16
     /// (None = auto: on with bf16 keys up to 1M context; the FP8 copy costs +50% indexer-key VRAM)
     pub kv_idx_rerank: Option<bool>,
+    /// K/V storage format of the sparse-attention layers (moe-kv round 3: FP8 or TurboQuant / mixed). Every tier
+    /// (VRAM, pinned RAM, NVMe, prefix files) stores this format.
+    pub kv_format: moe_kv::KvFormat,
+    /// indexer keys: 0 = per kv_idx_fp8 (bf16 / FP8), 1 = TurboQuant 4-bit keys (68 B/group), 2 = bf16 keys with a
+    /// TurboQuant 4-bit scan copy for rerank / shadow (instead of the FP8 copy)
+    pub kv_idx_tq4: u8,
     pub hot_blocks: usize,
     pub warm_blocks: usize,
     pub chunk: usize,
@@ -111,6 +117,19 @@ pub struct EngineOptions {
     pub chunked_dn: bool,
     /// load a static hot set of this many experts per layer... (0 = off)
     pub verbose: bool,
+    /// DeltaNet / conv state ring slots per sequence (rollback depth = ring - 1; MTP spec k needs ring >= k + 1).
+    /// 2 halves the per-sequence linear-attention VRAM (round 3: many concurrent sequences, spec off).
+    pub state_ring: usize,
+    /// sequences of max_context the automatic RAM tier is sized for (round 3: concurrent long sequences;
+    /// blocks that do not fit spill to NVMe and make decode synchronize on the selection)
+    pub kv_seqs: usize,
+    /// moe-kv RAM->VRAM promotions per layer step (None = moe-kv default 64; 0 = zero-copy reads only)
+    pub kv_promote: Option<usize>,
+    /// moe-kv per-sequence hot quota (hot_blocks / live sequences) against promotion thrash with many sequences
+    /// (default on: only active while more than one sequence exists; 262K x B=4 fp8 65.6 -> 76.2 tok/s)
+    pub kv_promote_quota: bool,
+    /// MTP shadow pass in multi-sequence steps (see moe_core::ModelOptions::batch_mtp)
+    pub batch_mtp: bool,
 }
 
 impl Default for EngineOptions {
@@ -146,6 +165,8 @@ impl Default for EngineOptions {
             kv_idx_fp8: None,
             kv_idx_shadow: 0,
             kv_idx_rerank: None,
+            kv_format: moe_kv::KvFormat::Fp8,
+            kv_idx_tq4: 0,
             hot_blocks: 6144,
             warm_blocks: 2048,
             chunk: 512,
@@ -161,6 +182,11 @@ impl Default for EngineOptions {
             prefill_fp8: true,
             chunked_dn: true,
             verbose: true,
+            state_ring: 4,
+            kv_seqs: 1,
+            kv_promote: None,
+            kv_promote_quota: true,
+            batch_mtp: true,
         }
     }
 }
@@ -231,7 +257,11 @@ pub struct MoeEngine {
     /// prefix cache (CLI / benchmarks): every `new_seq` loads this persisted prefix; the first `forward` of
     /// such a sequence may pass the whole prompt, and only the tokens after the cached prefix are run
     pub adopt_prefix: Option<PathBuf>,
+    /// MOE_SERVE_DEBUG bookkeeping of forward_batch (steps, (snapshot, start, rows))
+    dbg_batch: (usize, Option<(crate::report::Snap, std::time::Instant, usize)>),
     adopted: std::collections::HashSet<SeqId>,
+    /// round 3: set during multi-sequence decode steps (temporal predictor: rows are independent sequences)
+    multi_seq: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn note(log: &mut Vec<String>, verbose: bool, s: String) {
@@ -260,7 +290,7 @@ impl MoeEngine {
         };
         let stream = Stream::new()?;
         let fmt = if o.dense_fp8 { DenseFormat::Fp8 } else { DenseFormat::Bf16 };
-        let mopts = ModelOptions { dense: fmt, lm_head: fmt, chunk: o.chunk, naive_slots: o.naive_slots, mtp: o.mtp, prefill_chunk: o.prefill_chunk, prefill_fp8: o.prefill_fp8, chunked_deltanet: o.chunked_dn, dev_moe: o.dev_moe, ..Default::default() };
+        let mopts = ModelOptions { dense: fmt, lm_head: fmt, chunk: o.chunk, naive_slots: o.naive_slots, mtp: o.mtp, prefill_chunk: o.prefill_chunk, prefill_fp8: o.prefill_fp8, chunked_deltanet: o.chunked_dn, dev_moe: o.dev_moe, state_ring: o.state_ring, batch_mtp: o.batch_mtp, ..Default::default() };
         let nl = cfg.num_hidden_layers;
 
         // ---- attention ----
@@ -274,21 +304,22 @@ impl MoeEngine {
                 let layers: Vec<usize> = (0..nl).filter(|&l| cfg.is_full_attention(l)).collect();
                 // blocks of one layer at max_context
                 let per_layer = o.max_context.div_ceil(moe_kv::tier::BT);
+                let warm_bytes = o.kv_format.hot_bytes(); // RAM tier block = the hot block of the K/V format
                 let warm = if o.kv_ram_gb > 0.0 {
-                    ((o.kv_ram_gb * 1e9) as usize / moe_kv::tier::WARM_BYTES).max(64)
+                    ((o.kv_ram_gb * 1e9) as usize / warm_bytes).max(64)
                 } else if o.kv_auto {
                     // the whole context in pinned RAM (HOT part only; raw indexer keys go to NVMe), unless
                     // that would leave less than 2.5 GB of physical RAM free once the expert pack is loaded (1M measured: 12.4 GB
                     // still available after decode with a 4 GB reserve, but 16.7K blocks short of the whole context)
                     let nm = layers.len().max(1);
-                    let want = per_layer * nm;
+                    let want = per_layer * nm * o.kv_seqs.max(1);
                     let pack = if o.store == StoreKind::Pinned { std::fs::metadata(&o.expert_pack).map(|m| m.len()).unwrap_or(0) } else { 0 };
                     let reserve = pack + ((o.engram_cache_mb as u64) << 20) + (5u64 << 29);
                     let (avail, _) = crate::report::system_memory();
                     // main layers + the MTP layer (one more layer's share)
-                    let cap = (avail.saturating_sub(reserve) as usize / moe_kv::tier::WARM_BYTES) * nm / (nm + 1);
+                    let cap = (avail.saturating_sub(reserve) as usize / warm_bytes) * nm / (nm + 1);
                     if want > cap {
-                        note(&mut log, v, format!("KV: RAM tier capped at {cap} blocks ({:.1} GB) of {want} wanted (available RAM): the rest of the context spills to NVMe", (cap * moe_kv::tier::WARM_BYTES) as f64 / 1e9));
+                        note(&mut log, v, format!("KV: RAM tier capped at {cap} blocks ({:.1} GB) of {want} wanted (available RAM): the rest of the context spills to NVMe", (cap * warm_bytes) as f64 / 1e9));
                     }
                     want.min(cap).max(o.warm_blocks)
                 } else {
@@ -305,9 +336,14 @@ impl MoeEngine {
                     chunk: o.chunk.min(512),
                     idx_shadow: o.kv_idx_shadow,
                     idx_rerank: o.kv_idx_rerank.unwrap_or(o.max_context <= (1 << 20)),
+                    kv_format: o.kv_format,
+                    idx_tq4: o.kv_idx_tq4 == 1,
+                    idx_copy_tq4: o.kv_idx_tq4 == 2,
+                    promote_per_step: o.kv_promote.unwrap_or(moe_kv::KvOptions::default().promote_per_step),
+                    promote_quota: o.kv_promote_quota,
                     ..Default::default()
                 };
-                note(&mut log, v, format!("KV: max_context {}, hot {} blocks, warm {} blocks ({:.1} GB RAM), idx_fp8 {}, idx_rerank {}", kv.max_context, kv.hot_blocks, kv.warm_blocks, (kv.warm_blocks * moe_kv::tier::WARM_BYTES) as f64 / 1e9, kv.idx_fp8, kv.idx_rerank && !kv.idx_fp8));
+                note(&mut log, v, format!("KV: max_context {}, format {}, hot {} blocks, warm {} blocks ({:.1} GB RAM), idx_fp8 {}, idx_rerank {}, idx_tq4 {}", kv.max_context, kv.kv_format, kv.hot_blocks, kv.warm_blocks, (kv.warm_blocks * warm_bytes) as f64 / 1e9, kv.idx_fp8, kv.idx_rerank && !kv.idx_fp8, o.kv_idx_tq4));
                 let main = moe_kv::SparseAttention::new(ws.as_ref(), &layers, kv.clone()).context("SparseAttention (main layers)")?;
                 let mtp = if o.mtp {
                     // one layer: a tenth of the hot pool, the warm tier sized like one main layer's share
@@ -340,6 +376,7 @@ impl MoeEngine {
 
         // ---- MoE ----
         let moe_probe = Arc::new(Mutex::new(MoeProbe::default()));
+        let multi_seq = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let step = Arc::new(Mutex::new(StepCtx::default()));
         let mut draft = None;
         let mut cache_h = None;
@@ -389,7 +426,7 @@ impl MoeEngine {
                 comb = comb.with(CrossLayerPredictor::new(CrossLayerConfig::from_text_config(&cfg), w)?, 1.0);
             }
             if o.predictors == "all" || o.predictors == "temporal" {
-                comb = comb.with(TemporalPredictor::new(nl + 1, 2), 0.5);
+                comb = comb.with(TemporalPredictor::new(nl + 1, 2).with_multi_seq_flag(multi_seq.clone()), 0.5);
             }
             if o.predictors == "all" && o.mtp {
                 let d = DraftTokenPredictor::new(nl + 1, 2, 1 << 16);
@@ -434,7 +471,7 @@ impl MoeEngine {
         let model = Qwen4Model::new(ws, attn, Box::new(pm), ngram, mopts, stream)?;
         let load_seconds = t0.elapsed().as_secs_f64();
         note(&mut log, v, format!("loaded in {load_seconds:.1}s; dense weights {:.2} GB VRAM", model.dense_weight_bytes() as f64 / 1e9));
-        Ok(Self { model, opts: o, cache: cache_h, moe_probe, attn_probe, step, draft, engram, store: pinned, split: Some(split), load_seconds, log, hist: HashMap::new(), pinned_thread: None, adopt_prefix: None, adopted: Default::default() })
+        Ok(Self { model, opts: o, cache: cache_h, moe_probe, attn_probe, step, draft, engram, store: pinned, split: Some(split), load_seconds, log, hist: HashMap::new(), pinned_thread: None, adopt_prefix: None, adopted: Default::default(), multi_seq, dbg_batch: (0, None) })
     }
 
     /// Warm up the sequence's KV tiers (sparse attention): NVMe-only blocks into free RAM slots, recent
@@ -533,6 +570,8 @@ impl MoeEngine {
             s.tokens.extend_from_slice(tokens);
             s.new_step = true;
         }
+        // the previous forward's device-dispatch bookkeeping was drained by its device_flush
+        self.multi_seq.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(h) = self.hist.get_mut(&seq) {
             let pos0 = h.len();
             h.extend_from_slice(tokens);
@@ -572,6 +611,75 @@ impl MoeEngine {
             d.set_draft_tokens(&[(t, 0.8)]);
         }
         Ok((t, h))
+    }
+
+    /// Round 3: one decode step over several sequences (see `Qwen4Model::forward_batch`): every item appends
+    /// its tokens (total rows <= `moe_core::MAX_BATCH_ROWS`); dense weights and the union of the routed experts
+    /// are read once for all rows. The n-gram history / prefetch and the predictor step context cover all
+    /// sequences.
+    pub fn forward_batch(&mut self, items: &[moe_core::BatchItem<'_>], mode: moe_core::BatchOutMode) -> Result<moe_core::BatchOut> {
+        for it in items {
+            if self.adopted.contains(&it.seq) {
+                bail!("forward_batch: sequence {} still has to consume its adopted prefix (use forward first)", it.seq);
+            }
+            if self.opts.attn == AttnKind::Sparse {
+                let len = self.model.seq_len(it.seq);
+                anyhow::ensure!(len + it.tokens.len() <= self.opts.max_context, "sequence {} would exceed --max-context {}", it.seq, self.opts.max_context);
+            }
+        }
+        {
+            let mut s = self.step.lock();
+            s.tokens.clear();
+            for it in items {
+                s.tokens.extend_from_slice(it.tokens);
+            }
+            s.new_step = true;
+        }
+        for it in items {
+            if let Some(h) = self.hist.get_mut(&it.seq) {
+                let pos0 = h.len();
+                h.extend_from_slice(it.tokens);
+                if let Some(e) = &self.engram {
+                    e.prefetch(h, pos0, it.tokens.len());
+                }
+            }
+        }
+        self.multi_seq.store(items.len() > 1, std::sync::atomic::Ordering::Relaxed);
+        // MOE_SERVE_DEBUG=1: engine-side summary (cache hits, CPU wait, attention) every 32 batched steps
+        static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let dbg = *DBG.get_or_init(|| std::env::var("MOE_SERVE_DEBUG").is_ok_and(|v| v != "0"));
+        if dbg && self.dbg_batch.0 == 0 {
+            self.dbg_batch.1 = Some((crate::report::Snap::take(self), std::time::Instant::now(), 0));
+        }
+        let r = self.model.forward_batch(items, mode);
+        if dbg {
+            self.dbg_batch.0 += 1;
+            if let Some((_, _, rows)) = self.dbg_batch.1.as_mut() {
+                *rows += items.len();
+            }
+            if self.dbg_batch.0 >= 32 {
+                if let Some((s0, t0, rows)) = self.dbg_batch.1.take() {
+                    let dt = t0.elapsed().as_secs_f64();
+                    let s1 = crate::report::Snap::take(self);
+                    eprintln!("[engine] 32 batched steps, {rows} rows in {:.2}s ({:.1} ms/step) | {}", dt, 1e3 * dt / 32.0, s1.delta(&s0).summary(dt, rows));
+                }
+                self.dbg_batch.0 = 0;
+            }
+        }
+        if r.is_err() {
+            for it in items {
+                let n = self.model.seq_len(it.seq);
+                if let Some(h) = self.hist.get_mut(&it.seq) {
+                    h.truncate(n);
+                }
+            }
+        }
+        r
+    }
+
+    /// Device bytes the model keeps per sequence (DeltaNet / conv state rings, hidden history).
+    pub fn seq_state_bytes(&self) -> usize {
+        self.model.seq_state_bytes()
     }
 
     /// Wait until the cache's background prefetches are done (benchmark hygiene).
@@ -647,6 +755,26 @@ impl moe_serve::SpecLm for MoeEngine {
             d.set_draft_tokens(&[(am, 0.8)]);
         }
         Ok((logits, Some(h)))
+    }
+    fn max_batch_rows(&self) -> usize {
+        moe_core::MAX_BATCH_ROWS
+    }
+    fn forward_batch(&mut self, items: &[(SeqId, &[u32])], logits: bool) -> Result<moe_serve::spec::BatchStep> {
+        let bi: Vec<moe_core::BatchItem> = items.iter().map(|&(seq, tokens)| moe_core::BatchItem { seq, tokens }).collect();
+        let mode = if logits { moe_core::BatchOutMode::Logits } else { moe_core::BatchOutMode::Argmax };
+        let o = MoeEngine::forward_batch(self, &bi, mode)?;
+        let hidden = items.iter().map(|&(seq, _)| self.model.seq_hidden(seq)).collect();
+        Ok(moe_serve::spec::BatchStep { rows: o.rows, logits: o.logits, argmax: o.argmax, hidden })
+    }
+    fn seq_hidden(&self, seq: SeqId) -> Option<Hidden> {
+        self.model.seq_hidden(seq)
+    }
+    fn max_rollback(&self) -> usize {
+        self.model.options().state_ring - 1
+    }
+    fn take_prefix(&mut self, seq: SeqId) -> Option<Vec<u32>> {
+        // the caller skips the cached part itself: later forwards are plain continuations
+        if self.adopted.remove(&seq) { self.hist.get(&seq).cloned() } else { None }
     }
 }
 

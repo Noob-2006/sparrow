@@ -128,7 +128,7 @@ a direct encode). `cargo test -p moe-serve` now runs 35 tests.
   fixed-shape step, so graphs are not yet applied to real decode steps (see API request 3).
 * `hint_experts` gets hints only from a pluggable `DraftHinter` (e.g. `TokenExpertTable` from routing traces); M6
   cannot see routing through the frozen API (API request 2).
-* Batch 1 only (no continuous batching); `n` must be 1; no logprobs; tool-call arguments are streamed as one delta
+* Continuous batching since round 3 (see below); `n` must be 1; no logprobs; tool-call arguments are streamed as one delta
   per completed call (not incrementally).
 * Tool argument typing follows the Python parser (JSON if parseable, else string), not schema-driven.
 
@@ -147,3 +147,36 @@ a direct encode). `cargo test -p moe-serve` now runs 35 tests.
    buffers for fixed n_tokens (1 and k+1), so M6 (or M1) can capture it once with `moe_serve::graph::DecodeGraphs`.
 4. Optional: `ForwardOut` with device logits (or a top-k/argmax on device) to avoid copying 2×248320 floats per
    verified token to the host; the sampler only needs the top-k/top-p candidate set.
+
+## Round 3 (C): continuous batching
+* Engine loop (`engine.rs`). Each iteration:
+  1. Intake; block only when idle.
+  2. Drop cancelled waiting jobs.
+  3. Admit up to `--max-batch` (default 8).
+  4. Run one prefill chunk: the whole prompt when nothing is decoding, otherwise `--prefill-chunk` tokens
+     (default 512).
+  5. Run one decode step for every decoding request:
+     * one `SpecLm::forward_batch` over all of them, with the device argmax when every request is greedy without
+       penalties, otherwise logits rows;
+     * or per-request (speculative) steps while ≤ `--spec-max-active` (default 1) requests decode.
+  6. Finish requests (stop, max_tokens, cancel, error).
+* Multimodal prompts are prefilled whole at admission.
+* `queue_depth` counts waiting requests and `--max-queue` applies to them (503).
+* `SpecLm` additions, all with defaults:
+  * `max_batch_rows`;
+  * `forward_batch`, whose default loops over `forward`;
+  * `seq_hidden`;
+  * `max_rollback`, which caps the speculative k (the engine returns state_ring − 1).
+* `Generation` additions: `from_prefilled`, `pending`, `apply_batch_row`, `invalidate_hidden`.
+* **Tests (mock):** `continuous_batching_concurrent_requests` covers 6 staggered requests plus a cancelled
+  stream: outputs equal solo and batched time is under 0.6 × solo. `queue_full_with_batching` checks 503 with
+  batching on.
+* **Real model** (moe-engine NOTES, round 3):
+  * 8 concurrent streams completed or cancelled correctly; TTFT under load 0.92 s mean.
+  * Short-context aggregate looked like 48 tok/s, but that came from other processes' CPU load. On a quiet
+    machine the server step matches the CLI bench (`MOE_SERVE_DEBUG=1` prints both loop and engine summaries).
+* **262K × 8:** `moe serve --long-concurrency --adopt-prefix BASE -- --max-batch 8`.
+  * Decode: 105–110 tok/s aggregate with all 8 decoding.
+  * TTFT: grows by about 3.4 s per queued long request, because suffix prefills are serialized.
+* `SpecLm::take_prefix` (default None) lets admission skip an engine-side cached prefix when the token prompt
+  extends it.

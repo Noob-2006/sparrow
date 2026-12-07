@@ -49,11 +49,19 @@ pub struct TemporalPredictor {
     lookahead: usize,
     prev: Vec<Vec<u16>>,
     reuse: Vec<f32>,
+    /// Round 3: when set, the rows of an observed routing belong to independent sequences (multi-sequence
+    /// decode step), so the next step reuses the experts of ALL rows, not only of the last one.
+    multi_seq: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl TemporalPredictor {
     pub fn new(num_layers: usize, lookahead: usize) -> Self {
-        Self { num_layers, lookahead, prev: vec![Vec::new(); num_layers], reuse: vec![0.35; num_layers] }
+        Self { num_layers, lookahead, prev: vec![Vec::new(); num_layers], reuse: vec![0.35; num_layers], multi_seq: None }
+    }
+    /// Round 3: share a flag that the engine sets during multi-sequence decode steps (see `multi_seq`).
+    pub fn with_multi_seq_flag(mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.multi_seq = Some(flag);
+        self
     }
     pub fn hints(&self, layer: usize) -> Vec<(ExpertId, f32)> {
         let mut out = Vec::new();
@@ -74,7 +82,15 @@ impl RoutingObserver for TemporalPredictor {
         if layer >= self.num_layers {
             return;
         }
-        let cur = last_token_ids(routing);
+        let multi = self.multi_seq.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
+        let cur = if multi {
+            let mut v: Vec<u16> = routing.ids.clone();
+            v.sort_unstable();
+            v.dedup();
+            v
+        } else {
+            last_token_ids(routing)
+        };
         if cur.is_empty() {
             return;
         }

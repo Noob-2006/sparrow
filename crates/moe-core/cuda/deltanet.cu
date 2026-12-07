@@ -7,13 +7,11 @@
 #include "common.cuh"
 
 template <int DK>
-__global__ void deltanet_scan_kernel(const float* __restrict__ x, int ldx, int key_dim,
+__device__ __forceinline__ void deltanet_scan_body(const float* __restrict__ x, int ldx, int key_dim,
                                      const float* __restrict__ a, const float* __restrict__ b, int ldab,
                                      const float* __restrict__ A_log, const float* __restrict__ dt_bias,
                                      float* __restrict__ state, int ring, long long L, int keep, int zero_init,
-                                     float* __restrict__ out, int ldo, int T, int nk, int nv,
-                                     const long long* __restrict__ dL) {
-    if (dL) L = *dL;
+                                     float* __restrict__ out, int ldo, int T, int nk, int nv) {
     __shared__ float q_s[DK];
     __shared__ float k_s[DK];
     __shared__ float sh[32];
@@ -82,6 +80,34 @@ __global__ void deltanet_scan_kernel(const float* __restrict__ x, int ldx, int k
     }
 }
 
+template <int DK>
+__global__ void deltanet_scan_kernel(const float* __restrict__ x, int ldx, int key_dim,
+                                     const float* __restrict__ a, const float* __restrict__ b, int ldab,
+                                     const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+                                     float* __restrict__ state, int ring, long long L, int keep, int zero_init,
+                                     float* __restrict__ out, int ldo, int T, int nk, int nv,
+                                     const long long* __restrict__ dL) {
+    if (dL) L = *dL;
+    deltanet_scan_body<DK>(x, ldx, key_dim, a, b, ldab, A_log, dt_bias, state, ring, L, keep, zero_init, out, ldo, T,
+                           nk, nv);
+}
+
+// Multi-sequence decode (round 3): blockIdx.y = sequence. Each sequence has its own rows [row0, row0+t) of x / a /
+// b / out, its own state ring (desc.dn_state + layer_off floats) and position desc.L. Same math as the single
+// sequence kernel (shared body), so a sequence in a batch gets bit-identical DeltaNet outputs.
+template <int DK>
+__global__ void deltanet_scan_batch_kernel(const float* __restrict__ x, int ldx, int key_dim,
+                                           const float* __restrict__ a, const float* __restrict__ b, int ldab,
+                                           const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+                                           const BatchSeq* __restrict__ bd, long long layer_off, int ring,
+                                           float* __restrict__ out, int ldo, int nk, int nv) {
+    const BatchSeq d = bd[blockIdx.y];
+    if (d.t <= 0) return;
+    deltanet_scan_body<DK>(x + (size_t)d.row0 * ldx, ldx, key_dim, a + (size_t)d.row0 * ldab, b + (size_t)d.row0 * ldab,
+                           ldab, A_log, dt_bias, d.dn_state + layer_off, ring, d.L, d.keep < 1 ? 1 : d.keep, d.zero,
+                           out + (size_t)d.row0 * ldo, ldo, d.t, nk, nv);
+}
+
 // x: conv output f32 [T, 2*key_dim + value_dim]; a, b: f32 [T, nv] (ld ldab); out f32 [T, nv*dv].
 MC_EXPORT int moe_core_deltanet_scan(const float* x, int ldx, int key_dim, const float* a, const float* b, int ldab,
                                      const float* A_log, const float* dt_bias, float* state, int ring, long long L,
@@ -107,3 +133,27 @@ MC_EXPORT int moe_core_deltanet_scan(const float* x, int ldx, int key_dim, const
     }
     return 0;
 }
+
+MC_EXPORT int moe_core_deltanet_scan_batch(const float* x, int ldx, int key_dim, const float* a, const float* b,
+                                           int ldab, const float* A_log, const float* dt_bias, const void* bd,
+                                           int nseq, long long layer_off, int ring, float* out, int ldo, int nk,
+                                           int nv, int dk, int dv, cudaStream_t s) {
+    if (nseq <= 0) return 0;
+    dim3 g(nv, nseq);
+    const BatchSeq* d = (const BatchSeq*)bd;
+    switch (dk) {
+        case 32:
+            deltanet_scan_batch_kernel<32><<<g, dv, 0, s>>>(x, ldx, key_dim, a, b, ldab, A_log, dt_bias, d, layer_off, ring, out, ldo, nk, nv);
+            break;
+        case 64:
+            deltanet_scan_batch_kernel<64><<<g, dv, 0, s>>>(x, ldx, key_dim, a, b, ldab, A_log, dt_bias, d, layer_off, ring, out, ldo, nk, nv);
+            break;
+        case 128:
+            deltanet_scan_batch_kernel<128><<<g, dv, 0, s>>>(x, ldx, key_dim, a, b, ldab, A_log, dt_bias, d, layer_off, ring, out, ldo, nk, nv);
+            break;
+        default:
+            return -1;
+    }
+    return 0;
+}
+MC_EXPORT int moe_core_batch_seq_size() { return (int)sizeof(BatchSeq); }

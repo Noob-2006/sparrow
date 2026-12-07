@@ -6,6 +6,7 @@
 //! * [`adapters`]: shared cache handle, predictive MoE wrapper (observe/predict/prefetch, trace), probes.
 //! * [`engine`]: `MoeEngine` = model + handles, implements `CausalLm` + `moe_serve::SpecLm`.
 pub mod adapters;
+pub mod batchbench;
 pub mod devmoe;
 pub mod engine;
 pub mod fastmoe;

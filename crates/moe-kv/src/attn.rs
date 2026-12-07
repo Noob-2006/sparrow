@@ -17,7 +17,7 @@ use crate::tier::*;
 use crate::weights::{read_layer, DevAttnWeights, HostAttnWeights};
 use anyhow::{anyhow, bail, Context, Result};
 use moe_api::cuda::{memcpy_d2d, memcpy_d2h, memcpy_h2d};
-use moe_api::{DevPtr, DeviceBuffer, Event, FullAttention, Hidden, PinnedBuffer, SeqId, Stream, TextConfig, WeightSource};
+use moe_api::{AttnItem, DevPtr, DeviceBuffer, Event, FullAttention, Hidden, PinnedBuffer, SeqId, Stream, TextConfig, WeightSource};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,10 +46,7 @@ pub const SELW: usize = 512;
 pub const RING: usize = 4096;
 pub const PROJ_W: usize = 9856;
 const MAX_TQ: usize = 8;
-/// bytes of one staged 4-token group (K, V, K scales, V scales of both kv heads)
-pub(crate) const GSTAGE_BYTES: usize = 2 * 4 * 2 * 256 + 2 * 4 * 2 * 4;
 const ROWSTATE_BYTES: usize = 32;
-const KS_OFF_H: usize = 2 * BT * 2 * 256;
 
 #[derive(Debug, Clone)]
 pub struct KvOptions {
@@ -73,11 +70,21 @@ pub struct KvOptions {
     pub yarn_factor: Option<f64>,
     /// Max blocks promoted RAM->VRAM per layer step.
     pub promote_per_step: usize,
+    /// Multi-sequence hot-pool admission (round 3): a sequence may promote RAM->VRAM only while it holds fewer
+    /// than hot_blocks / live sequences hot slots (prevents promotion thrash when the sequences' combined working
+    /// set exceeds the pool; blocks beyond the quota are read zero-copy from RAM). Default false (unchanged).
+    pub promote_quota: bool,
     /// Store compressed indexer keys as 4-bit codes + one f16 scale per 32 dims (80 B/group incl. pad,
     /// vs 132 B FP8). Overrides `idx_fp8`. Approximate: see NOTES (KV compression).
     pub idx_q4: bool,
-    /// K/V storage format.
+    /// K/V storage format of every tier (VRAM / RAM / NVMe / prefix files): FP8 (default) or a TurboQuant
+    /// format (round 3, see `KvFormat`).
     pub kv_format: KvFormat,
+    /// Store compressed indexer keys as TurboQuant 4-bit (rotated, Lloyd-Max, 64 B + f32 gain = 68 B/group).
+    /// Overrides idx_fp8 / idx_q4.
+    pub idx_tq4: bool,
+    /// bf16 indexer keys with idx_rerank / idx_shadow: the scan copy is tq4 (68 B/group) instead of FP8 (132 B).
+    pub idx_copy_tq4: bool,
     /// VRAM staging area (blocks) for multi-row (prefill) attention: pinned-RAM blocks touched by a chunk
     /// are copied once into VRAM instead of being read over PCIe by every row. 0 disables.
     pub stage_blocks: usize,
@@ -98,22 +105,7 @@ pub struct KvOptions {
     pub idx_rerank: bool,
 }
 
-/// K/V storage format of a block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum KvFormat {
-    /// FP8 E4M3 K and V, one scale per (token, kv head).
-    #[default]
-    Fp8,
-}
-impl std::str::FromStr for KvFormat {
-    type Err = anyhow::Error;
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "fp8" => Ok(KvFormat::Fp8),
-            _ => bail!("unknown KV format {s} (fp8)"),
-        }
-    }
-}
+pub use crate::tq::KvFormat;
 impl Default for KvOptions {
     fn default() -> Self {
         Self {
@@ -127,6 +119,7 @@ impl Default for KvOptions {
             chunk: 512,
             yarn_factor: None,
             promote_per_step: 64,
+            promote_quota: false,
             idx_q4: false,
             kv_format: KvFormat::Fp8,
             stage_blocks: 1024,
@@ -134,6 +127,8 @@ impl Default for KvOptions {
             mma_attention: true,
             idx_shadow: 0,
             idx_rerank: false,
+            idx_tq4: false,
+            idx_copy_tq4: false,
         }
     }
 }
@@ -158,6 +153,8 @@ pub struct KvStats {
     pub shadow_rows: u64,
     pub shadow_overlap_sum: f64,
     pub shadow_overlap_min: f64,
+    /// promote_quota: layer steps whose promotion candidates were all refused by the per-sequence hot quota
+    pub promo_skipped: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -226,6 +223,33 @@ struct Seq {
     gpos: Option<Vec<[i32; 3]>>,
 }
 
+/// Decode-row buffers of one `forward_multi` item (MAX_TQ rows): the select output and the post-kernel q / gate the
+/// attention launch reads, kept per item so all selects can run before a single host sync.
+struct MultiSlot {
+    q: DeviceBuffer,
+    gate: DeviceBuffer,
+    sel: DeviceBuffer,
+    sel_cnt: DeviceBuffer,
+}
+
+impl MultiSlot {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            q: DeviceBuffer::new(MAX_TQ * 4096 * 2)?,
+            gate: DeviceBuffer::new(MAX_TQ * 4096 * 2)?,
+            sel: DeviceBuffer::new(MAX_TQ * SELW * 4)?,
+            sel_cnt: DeviceBuffer::new(MAX_TQ * 4)?,
+        })
+    }
+}
+
+/// Per-chunk state carried from `chunk_pre` (projections .. selection) to `chunk_post` (attention .. bookkeeping).
+struct ChunkState {
+    b0: usize,
+    b1: usize,
+    prev_groups: Option<Vec<i32>>,
+}
+
 struct Ws {
     proj: DeviceBuffer,
     q: DeviceBuffer,
@@ -271,9 +295,11 @@ struct Ws {
     gstage_mark: DeviceBuffer,
     gstage_src: DeviceBuffer,
     pmode_host: PinnedBuffer,
+    /// rotated indexer queries (TurboQuant indexer keys / tq4 copy)
+    qrot: DeviceBuffer,
 }
 impl Ws {
-    fn new(chunk: usize, max_groups: usize, max_blocks: usize, stage_blocks: usize) -> Result<Self> {
+    fn new(chunk: usize, max_groups: usize, max_blocks: usize, stage_blocks: usize, hot: usize, gbytes: usize) -> Result<Self> {
         let cap = unsafe { ffi::moe_kv_cap() } as usize;
         let ns = MAX_TQ * 16 * 16;
         Ok(Self {
@@ -304,8 +330,8 @@ impl Ws {
             scratch: DeviceBuffer::new(MAX_TQ * max_groups.max(1) * 4)?,
             gstride: max_groups.max(1),
             sel_host: PinnedBuffer::new(chunk * (SELW + 1) * 4)?,
-            staging: PinnedBuffer::new(BLOCK_BYTES)?,
-            stage: if stage_blocks > 0 { Some(DeviceBuffer::new(stage_blocks * HOT_BYTES).context("prefill staging area")?) } else { None },
+            staging: PinnedBuffer::new(hot + RAW_BYTES)?,
+            stage: if stage_blocks > 0 { Some(DeviceBuffer::new(stage_blocks * hot).context("prefill staging area")?) } else { None },
             stage_cap: stage_blocks,
             stage_local: DeviceBuffer::new(max_blocks.max(1) * 8)?,
             stage_mark: DeviceBuffer::new(max_blocks.max(1))?,
@@ -319,18 +345,19 @@ impl Ws {
             pdense: DeviceBuffer::new(chunk * 2048 * 4)?,
             rpos: DeviceBuffer::new(chunk * 12)?,
             gpos: DeviceBuffer::new((chunk / 4 + 2) * 12)?,
-            gstage_cap: stage_blocks * HOT_BYTES / GSTAGE_BYTES,
+            gstage_cap: stage_blocks * hot / gbytes,
             gstage_local: DeviceBuffer::new(max_groups.max(1) * 8)?,
             gstage_mark: DeviceBuffer::new(max_groups.max(1))?,
-            gstage_src: DeviceBuffer::new((stage_blocks * HOT_BYTES / GSTAGE_BYTES).max(1) * 8)?,
+            gstage_src: DeviceBuffer::new((stage_blocks * hot / gbytes).max(1) * 8)?,
             pmode_host: PinnedBuffer::new(chunk * 4)?,
+            qrot: DeviceBuffer::new(chunk * 512 * 4)?,
         })
     }
     fn bytes(&self) -> usize {
         [
             &self.proj, &self.q, &self.gate, &self.qidx, &self.sel, &self.sel_cnt, &self.attn, &self.pm, &self.pl, &self.pacc, &self.mode,
             &self.thr, &self.cand_cnt, &self.cand_idx, &self.cand_sc, &self.rowstate, &self.ghist, &self.scratch,
-            &self.stage_local, &self.stage_mark, &self.stage_src, &self.stage_cnt, &self.pmode, &self.pthr, &self.pcnt, &self.pidx, &self.psc, &self.pdense, &self.rpos, &self.gpos, &self.gstage_local, &self.gstage_mark, &self.gstage_src,
+            &self.stage_local, &self.stage_mark, &self.stage_src, &self.stage_cnt, &self.pmode, &self.pthr, &self.pcnt, &self.pidx, &self.psc, &self.pdense, &self.rpos, &self.gpos, &self.gstage_local, &self.gstage_mark, &self.gstage_src, &self.qrot,
         ]
         .iter()
         .map(|b| b.len())
@@ -379,6 +406,10 @@ pub struct SparseAttention {
     /// slot whose ticket is > wb_synced must synchronize first.
     wb_epoch: u64,
     wb_synced: u64,
+    /// per-item q / gate / selection buffers of `forward_multi` (swapped into `ws` while an item runs)
+    mslots: Vec<MultiSlot>,
+    /// pinned read-back of the items' selections in `forward_multi`
+    mhost: Option<PinnedBuffer>,
     dirty: Vec<(SeqId, usize)>,
     pub stats: KvStats,
     eps: f32,
@@ -401,6 +432,12 @@ pub struct SparseAttention {
     tab_off: usize,
     tab_uses: std::collections::VecDeque<(usize, usize, Event)>,
     tab_pool: Vec<Event>,
+    /// block bytes in VRAM / RAM / NVMe spill (K/V format dependent) and full payload incl. raw indexer keys
+    hot_bytes: usize,
+    block_bytes: usize,
+    /// K / V bits of the format (8 = FP8)
+    kb: i32,
+    vb: i32,
 }
 
 /// u64 entries of the table-update ring
@@ -477,7 +514,9 @@ impl SparseAttention {
         sync_at(&s, 449)?;
         let max_blocks = opts.max_context.div_ceil(BT);
         let max_groups = opts.max_context / 4 + 1;
-        let warm = WarmPool::new(opts.warm_blocks, opts.warm_chunk_blocks)?;
+        let hot_bytes = opts.kv_format.hot_bytes();
+        let (kb, vb) = opts.kv_format.bits();
+        let warm = WarmPool::new(opts.warm_blocks, opts.warm_chunk_blocks, hot_bytes)?;
         Ok(Self {
             eps: cfg.rms_norm_eps as f32,
             cfg,
@@ -485,18 +524,20 @@ impl SparseAttention {
             weights,
             rope,
             inv_freq,
-            hot: HotPool::new(opts.hot_blocks)?,
+            hot: HotPool::new(opts.hot_blocks, hot_bytes)?,
             warm_locked: vec![false; opts.warm_blocks],
             hot_locked: vec![false; opts.hot_blocks],
             warm,
-            cold: ColdStore::new(&opts.cold_dir),
+            cold: ColdStore::new(&opts.cold_dir, hot_bytes),
             seqs: HashMap::new(),
             next_seq: 1,
-            ws: Ws::new(opts.chunk, max_groups, max_blocks, opts.stage_blocks)?,
+            ws: Ws::new(opts.chunk, max_groups, max_blocks, opts.stage_blocks, hot_bytes, opts.kv_format.group_bytes())?,
             copy: Stream::new()?,
             evict_ev: Event::new()?,
             wb_epoch: 0,
             wb_synced: 0,
+            mslots: Vec::new(),
+            mhost: None,
             dirty: Vec::new(),
             stats: KvStats::default(),
             max_blocks,
@@ -512,6 +553,10 @@ impl SparseAttention {
             raw_owner: vec![None; RAW_STAGE],
             raw_free: (0..RAW_STAGE as u32).rev().collect(),
             shadow_ws: None,
+            hot_bytes,
+            block_bytes: hot_bytes + RAW_BYTES,
+            kb: kb as i32,
+            vb: vb as i32,
             opts,
         })
     }
@@ -538,6 +583,8 @@ impl SparseAttention {
         for s in self.seqs.values() {
             for l in &s.layers {
                 r.vram_idx_keys += l.idx8.as_ref().map_or(0, |b| b.len()) + l.idxs.as_ref().map_or(0, |b| b.len()) + l.idx16.as_ref().map_or(0, |b| b.len());
+                // scan copy of idx_rerank / idx_shadow (FP8 or tq4)
+                r.vram_idx_keys += l.sh8.as_ref().map_or(0, |b| b.len()) + l.shs.as_ref().map_or(0, |b| b.len());
                 r.vram_tables_rings += l.table.len() + l.ring.len() + l.sref.len();
             }
         }
@@ -552,7 +599,7 @@ impl SparseAttention {
         table.zero(&s)?;
         let sref = DeviceBuffer::new((SELW + 1) * 4)?;
         sref.zero(&s)?;
-        let (idx8, idxs, idx16) = if self.opts.idx_fp8 || self.opts.idx_q4 {
+        let (idx8, idxs, idx16) = if self.idx8_mode() {
             (Some(DeviceBuffer::new(gcap * self.idx_row8())?), Some(DeviceBuffer::new(gcap * 4)?), None)
         } else {
             (None, None, Some(DeviceBuffer::new(gcap * 256)?))
@@ -819,7 +866,7 @@ impl SparseAttention {
     }
 
     fn ensure_capacity(&mut self, seq: SeqId, li: usize, blocks: usize, groups: usize, s: &Stream) -> Result<()> {
-        let fp8 = self.opts.idx_fp8 || self.opts.idx_q4;
+        let fp8 = self.idx8_mode();
         let row8 = self.idx_row8();
         let (max_blocks, max_groups) = (self.max_blocks, self.max_groups);
         let sl = &mut self.seqs.get_mut(&seq).unwrap().layers[li];
@@ -856,25 +903,37 @@ impl SparseAttention {
         Ok(())
     }
 
-    /// bytes per group of the `idx8` buffer: FP8 row (128) or q4 row (80)
+    /// compressed indexer keys live in `idx8` (+ `idxs` scales): FP8, q4 or tq4
+    fn idx8_mode(&self) -> bool {
+        self.opts.idx_fp8 || self.opts.idx_q4 || self.opts.idx_tq4
+    }
+    /// bytes per group of the `idx8` buffer: FP8 row (128), q4 row (80) or tq4 row (64)
     fn idx_row8(&self) -> usize {
-        if self.opts.idx_q4 {
+        if self.opts.idx_tq4 {
+            64
+        } else if self.opts.idx_q4 {
             80
         } else {
             128
         }
     }
-    /// indexer key format for the kernels: 0 bf16, 1 FP8, 2 q4
+    /// indexer key format for the kernels: 0 bf16, 1 FP8, 2 q4, 4 tq4
     fn idx_fmt(&self) -> i32 {
-        if self.opts.idx_q4 {
+        if self.opts.idx_tq4 {
+            4
+        } else if self.opts.idx_q4 {
             2
         } else {
             self.opts.idx_fp8 as i32
         }
     }
+    /// the post kernel must write rotated indexer queries (ws.qrot)
+    fn need_qrot(&self) -> bool {
+        self.opts.idx_tq4 || (self.opts.idx_copy_tq4 && !self.idx8_mode() && (self.opts.idx_rerank || self.opts.idx_shadow > 0))
+    }
     /// persisted bytes per group (idx8 row + f32 scale, or bf16 row)
     fn idx_row_file(&self) -> usize {
-        if self.opts.idx_fp8 || self.opts.idx_q4 {
+        if self.idx8_mode() {
             self.idx_row8() + 4
         } else {
             256
@@ -940,6 +999,14 @@ impl SparseAttention {
                 }
             }
         }
+        if !cand.is_empty() && self.opts.promote_quota && self.seqs.len() > 1 {
+            let quota = self.hot.clock.len() / self.seqs.len();
+            let mine = self.hot.clock.owner.iter().filter(|o| o.is_some_and(|r| r.seq == seq)).count();
+            cand.truncate(quota.saturating_sub(mine));
+            if cand.is_empty() {
+                self.stats.promo_skipped += 1;
+            }
+        }
         if cand.is_empty() {
             return Ok(());
         }
@@ -965,7 +1032,7 @@ impl SparseAttention {
                 jobs[2 * i] = self.warm.dev(w);
                 jobs[2 * i + 1] = self.hot.ptr(slot);
             }
-            ck(unsafe { ffi::moe_kv_copy_blocks(sl.promo_jobs_dev as *const u64, issued.len() as i32, HOT_BYTES as i32, self.copy.raw()) }, "moe_kv_copy_blocks")?;
+            ck(unsafe { ffi::moe_kv_copy_blocks(sl.promo_jobs_dev as *const u64, issued.len() as i32, self.hot_bytes as i32, self.copy.raw()) }, "moe_kv_copy_blocks")?;
         }
         let ev = Arc::new(Event::new()?);
         ev.record(&self.copy)?;
@@ -974,7 +1041,7 @@ impl SparseAttention {
             sl.pending.push((b as u32, slot, ev.clone()));
         }
         self.stats.promoted_blocks += issued.len() as u64;
-        self.stats.promoted_bytes += (issued.len() * HOT_BYTES) as u64;
+        self.stats.promoted_bytes += (issued.len() * self.hot_bytes) as u64;
         Ok(())
     }
 
@@ -1059,8 +1126,8 @@ impl SparseAttention {
             self.set_table(seq, li, b, d);
         }
         self.stats.cold_loads += jobs.len() as u64;
-        self.stats.cold_bytes += (jobs.len() * HOT_BYTES) as u64;
-        self.cold.bytes_read += (jobs.len() * HOT_BYTES) as u64;
+        self.stats.cold_bytes += (jobs.len() * self.hot_bytes) as u64;
+        self.cold.bytes_read += (jobs.len() * self.hot_bytes) as u64;
         if let Some(e) = err {
             return Err(e);
         }
@@ -1073,14 +1140,14 @@ impl SparseAttention {
             locked.push((true, slot as usize));
             self.flush_tables(s)?;
             sync_at(s, 1018)?;
-            self.cold.read(loc, &mut self.ws.staging.as_mut_slice()[..HOT_BYTES])?;
-            memcpy_h2d(DevPtr(self.hot.ptr(slot)), self.ws.staging.as_ptr(), HOT_BYTES, s)?;
+            self.cold.read(loc, &mut self.ws.staging.as_mut_slice()[..self.hot_bytes])?;
+            memcpy_h2d(DevPtr(self.hot.ptr(slot)), self.ws.staging.as_ptr(), self.hot_bytes, s)?;
             sync_at(s, 1021)?;
             self.with_meta(r, |m| m.hot = slot as i32);
             let p = self.hot.ptr(slot);
             self.set_table(seq, li, b, p);
             self.stats.cold_loads += 1;
-            self.stats.cold_bytes += HOT_BYTES as u64;
+            self.stats.cold_bytes += self.hot_bytes as u64;
         }
         self.flush_tables(s)
     }
@@ -1102,7 +1169,7 @@ impl SparseAttention {
             Some(w) => {
                 self.flush_tables(s)?;
                 let h = self.warm.host(w);
-                memcpy_d2h(h, DevPtr(hot), HOT_BYTES, s)?;
+                memcpy_d2h(h, DevPtr(hot), self.hot_bytes, s)?;
                 // fresh ticket: a sync point earlier in this forward must not cover this copy
                 self.wb_epoch += 1;
                 self.warm.epoch[w as usize] = self.wb_epoch;
@@ -1114,7 +1181,7 @@ impl SparseAttention {
             None => {
                 self.flush_tables(s)?;
                 let h = self.ws.staging.as_ptr();
-                memcpy_d2h(h, DevPtr(hot), HOT_BYTES, s)?;
+                memcpy_d2h(h, DevPtr(hot), self.hot_bytes, s)?;
                 sync_at(s, 1061)?;
                 let loc = self.cold.write_block(self.ws.staging.as_slice())?;
                 self.wb_epoch += 1;
@@ -1135,6 +1202,23 @@ impl SparseAttention {
     // ?????????????????????????????????????????????????? forward ??????????????????????????????????????????????????
 
     fn forward_chunk(&mut self, seq: SeqId, li: usize, x: DevPtr, t: usize, pos0: usize, out: DevPtr, s: &Stream) -> Result<()> {
+        let st = self.chunk_pre(seq, li, x, t, pos0, s)?;
+        self.chunk_post(seq, li, t, pos0, out, s, st, None)
+    }
+
+    /// Read the selection rows of the current chunk back to the host (one stream sync).
+    fn read_selection(&mut self, t: usize, s: &Stream) -> Result<Vec<i32>> {
+        self.stats.sync_selects += 1;
+        let hs = self.ws.sel_host.as_ptr();
+        memcpy_d2h(hs, self.ws.sel.ptr(), t * SELW * 4, s)?;
+        memcpy_d2h(unsafe { hs.add(t * SELW * 4) }, self.ws.sel_cnt.ptr(), t * 4, s)?;
+        sync_at(s, 1275)?;
+        self.wb_synced = self.wb_epoch;
+        Ok(unsafe { std::slice::from_raw_parts(hs as *const i32, t * (SELW + 1)) }.to_vec())
+    }
+
+    /// projections, cache writes, indexer keys and the top-k selection of one chunk (into ws.sel / ws.sel_cnt)
+    fn chunk_pre(&mut self, seq: SeqId, li: usize, x: DevPtr, t: usize, pos0: usize, s: &Stream) -> Result<ChunkState> {
         self.apply_pending(seq, li, s, false)?;
         {
             let sl = &mut self.seqs.get_mut(&seq).unwrap().layers[li];
@@ -1203,6 +1287,9 @@ impl SparseAttention {
                     sl.ring.ptr().as_mut_ptr(),
                     (RING - 1) as i32,
                     if self.chunk_rpos { ws.rpos.ptr().as_ptr() } else { std::ptr::null() },
+                    self.kb,
+                    self.vb,
+                    if self.need_qrot() { ws.qrot.ptr().as_mut_ptr() as *mut f32 } else { std::ptr::null_mut() },
                     s.raw(),
                 )
             },
@@ -1235,7 +1322,7 @@ impl SparseAttention {
         let rerank = self.opts.idx_rerank && fp8 == 0 && t <= MAX_TQ;
         let (sk8, sks, sfmt) = if rerank {
             let (a, b) = self.ensure_fp8_copy(seq, li, g_old, g_new, s)?;
-            (a, b, 3)
+            (a, b, if self.opts.idx_copy_tq4 { 5 } else { 3 })
         } else {
             (k8, ks, fp8)
         };
@@ -1258,7 +1345,7 @@ impl SparseAttention {
             ck(
                 unsafe {
                     ffi::moe_kv_select_chunk(
-                        ws.qidx.ptr().as_ptr(),
+                        if fp8 == 4 { ws.qrot.ptr().as_ptr() } else { ws.qidx.ptr().as_ptr() },
                         t as i32,
                         pos0 as i32,
                         k8.as_ptr(),
@@ -1308,6 +1395,7 @@ impl SparseAttention {
                 unsafe {
                     ffi::moe_kv_select(
                         ws.qidx.ptr().offset(r0 * 512 * 4).as_ptr(),
+                        ws.qrot.ptr().offset(r0 * 512 * 4).as_ptr(),
                         tq as i32,
                         (pos0 + r0) as i32,
                         sk8.as_ptr(),
@@ -1330,18 +1418,24 @@ impl SparseAttention {
         if self.opts.idx_shadow > 0 && redo.is_none() && fp8 == 0 && t <= MAX_TQ {
             self.shadow_select(seq, li, t, pos0, g_old, g_new, s)?;
         }
+        Ok(ChunkState { b0, b1, prev_groups })
+    }
+
+    /// attention over the selection in ws.sel (staging NVMe-only blocks first), o_proj, write-back, promotions.
+    /// `host_sel`: the selection rows already read back to the host (t * SELW entries, then t counts).
+    #[allow(clippy::too_many_arguments)]
+    fn chunk_post(&mut self, seq: SeqId, li: usize, t: usize, pos0: usize, out: DevPtr, s: &Stream, st: ChunkState, host_sel: Option<Vec<i32>>) -> Result<()> {
+        let ChunkState { b0, b1, prev_groups } = st;
         let sl = &self.seqs[&seq].layers[li];
 
         // cold blocks among the selection must be staged before attention
         let mut promo_groups: Option<Vec<i32>> = None;
-        if sl.n_cold > 0 {
-            self.stats.sync_selects += 1;
-            let hs = self.ws.sel_host.as_ptr();
-            memcpy_d2h(hs, self.ws.sel.ptr(), t * SELW * 4, s)?;
-            memcpy_d2h(unsafe { hs.add(t * SELW * 4) }, self.ws.sel_cnt.ptr(), t * 4, s)?;
-            sync_at(s, 1275)?;
-            self.wb_synced = self.wb_epoch;
-            let all: Vec<i32> = unsafe { std::slice::from_raw_parts(hs as *const i32, t * (SELW + 1)) }.to_vec();
+        let host_sel = match host_sel {
+            Some(h) => Some(h),
+            None if sl.n_cold > 0 => Some(self.read_selection(t, s)?),
+            None => None,
+        };
+        if let Some(all) = host_sel {
             let (sel, cnt) = all.split_at(t * SELW);
             // rows are processed in sub-ranges whose touched blocks fit into the RAM+VRAM pools
             let limit = ((self.warm.clock.len() + self.hot.clock.len()) * 3 / 4).max(SELW + 8);
@@ -1430,12 +1524,14 @@ impl SparseAttention {
     /// converted yet or recomputed by this chunk's compress. Returns (keys8, scales).
     fn ensure_fp8_copy(&mut self, seq: SeqId, li: usize, g_old: usize, g_new: usize, s: &Stream) -> Result<(DevPtr, DevPtr)> {
         let gcap = self.seqs[&seq].layers[li].gcap;
+        let tq4 = self.opts.idx_copy_tq4;
+        let row = if tq4 { 64 } else { 128 };
         let sl = &mut self.seqs.get_mut(&seq).unwrap().layers[li];
         if sl.sh_cap < gcap {
-            let k = DeviceBuffer::new(gcap * 128)?;
+            let k = DeviceBuffer::new(gcap * row)?;
             let sc = DeviceBuffer::new(gcap * 4)?;
             if let (Some(o8), Some(os)) = (&sl.sh8, &sl.shs) {
-                memcpy_d2d(k.ptr(), o8.ptr(), sl.sh_cap * 128, s)?;
+                memcpy_d2d(k.ptr(), o8.ptr(), sl.sh_cap * row, s)?;
                 memcpy_d2d(sc.ptr(), os.ptr(), sl.sh_cap * 4, s)?;
                 sync_at(s, 1378)?;
             }
@@ -1452,7 +1548,11 @@ impl SparseAttention {
         let k16 = sl.idx16.as_ref().unwrap().ptr();
         let (p8, ps) = (sl.sh8.as_ref().unwrap().ptr(), sl.shs.as_ref().unwrap().ptr());
         if g_new > a {
-            ck(unsafe { ffi::moe_kv_idx16_to_fp8(k16.as_ptr(), a as i32, (g_new - a) as i32, p8.as_mut_ptr(), ps.as_mut_ptr(), s.raw()) }, "moe_kv_idx16_to_fp8")?;
+            if tq4 {
+                ck(unsafe { ffi::moe_kv_idx16_to_tq4(k16.as_ptr(), a as i32, (g_new - a) as i32, p8.as_mut_ptr(), ps.as_mut_ptr(), s.raw()) }, "moe_kv_idx16_to_tq4")?;
+            } else {
+                ck(unsafe { ffi::moe_kv_idx16_to_fp8(k16.as_ptr(), a as i32, (g_new - a) as i32, p8.as_mut_ptr(), ps.as_mut_ptr(), s.raw()) }, "moe_kv_idx16_to_fp8")?;
+            }
         }
         sl.sh_n = g_new;
         Ok((p8, ps))
@@ -1488,13 +1588,20 @@ impl SparseAttention {
             unsafe {
                 ffi::moe_kv_select(
                     ws.qidx.ptr().as_ptr(),
+                    ws.qrot.ptr().as_ptr(),
                     t as i32,
                     pos0 as i32,
                     sl.sh8.as_ref().unwrap().ptr().as_ptr(),
                     sl.shs.as_ref().unwrap().ptr().as_ptr(),
                     // with idx_rerank the main selection is the reranked one: compare it with pure bf16
                     if rr { sl.idx16.as_ref().unwrap().ptr().as_ptr() } else { std::ptr::null() },
-                    if rr { 0 } else { 1 },
+                    if rr {
+                        0
+                    } else if self.opts.idx_copy_tq4 {
+                        4
+                    } else {
+                        1
+                    },
                     sref.as_ptr(),
                     sref.offset(SELW * 4).as_ptr(),
                     &sws,
@@ -1552,9 +1659,37 @@ impl SparseAttention {
         let qoff = r0 * 4096 * 2;
         let mut table = sl.table.ptr();
         let mut glocal: *const u64 = std::ptr::null();
+        let fp8kv = self.opts.kv_format == KvFormat::Fp8;
+        let (kb, vb) = (self.kb, self.vb);
         if n > MAX_TQ && self.opts.mma_attention && ws.gstage_cap > 0 {
             if let (Some(stage), Some(hot)) = (&ws.stage, &self.hot.buf) {
                 let ngroups = (pos0 + r1) / 4 + 1;
+                if !fp8kv {
+                    ck(
+                        unsafe {
+                            ffi::moe_kv_gstage_fmt(
+                                ws.sel.ptr().offset(r0 * SELW * 4).as_ptr(),
+                                ws.sel_cnt.ptr().offset(r0 * 4).as_ptr(),
+                                n as i32,
+                                sl.table.ptr().as_ptr(),
+                                ngroups as i32,
+                                hot.ptr().0,
+                                hot.ptr().0 + hot.len() as u64,
+                                stage.ptr().as_mut_ptr(),
+                                ws.gstage_cap as i32,
+                                ws.gstage_local.ptr().as_mut_ptr(),
+                                ws.gstage_mark.ptr().as_mut_ptr(),
+                                ws.stage_cnt.ptr().as_mut_ptr(),
+                                ws.gstage_src.ptr().as_mut_ptr(),
+                                96,
+                                kb,
+                                vb,
+                                s.raw(),
+                            )
+                        },
+                        "moe_kv_gstage_fmt",
+                    )?;
+                } else {
                 ck(
                     unsafe {
                         ffi::moe_kv_gstage(
@@ -1577,6 +1712,7 @@ impl SparseAttention {
                     },
                     "moe_kv_gstage",
                 )?;
+                }
                 glocal = ws.gstage_local.ptr().as_ptr();
             }
         } else if n > MAX_TQ {
@@ -1584,7 +1720,7 @@ impl SparseAttention {
                 let nb = sl.blocks.len();
                 ck(
                     unsafe {
-                        ffi::moe_kv_stage(
+                        ffi::moe_kv_stage_fmt(
                             ws.sel.ptr().offset(r0 * SELW * 4).as_ptr(),
                             ws.sel_cnt.ptr().offset(r0 * 4).as_ptr(),
                             n as i32,
@@ -1599,13 +1735,62 @@ impl SparseAttention {
                             ws.stage_cnt.ptr().as_mut_ptr(),
                             ws.stage_src.ptr().as_mut_ptr(),
                             ws.stage_cap.min(96) as i32,
+                            self.hot_bytes as i32,
                             s.raw(),
                         )
                     },
-                    "moe_kv_stage",
+                    "moe_kv_stage_fmt",
                 )?;
                 table = ws.stage_local.ptr();
             }
+        }
+        if !fp8kv {
+            let scale = 1.0 / (self.cfg.head_dim as f32).sqrt();
+            if nsplit == 1 && self.opts.mma_attention {
+                return ck(
+                    unsafe {
+                        ffi::moe_kv_attention_mma_fmt(
+                            ws.q.ptr().offset(qoff).as_ptr(),
+                            ws.sel.ptr().offset(r0 * SELW * 4).as_ptr(),
+                            ws.sel_cnt.ptr().offset(r0 * 4).as_ptr(),
+                            n as i32,
+                            (pos0 + r0) as i32,
+                            table.as_ptr(),
+                            scale,
+                            ws.gate.ptr().offset(qoff).as_ptr(),
+                            ws.attn.ptr().offset(qoff).as_mut_ptr(),
+                            glocal,
+                            kb,
+                            vb,
+                            s.raw(),
+                        )
+                    },
+                    "moe_kv_attention_mma_fmt",
+                );
+            }
+            return ck(
+                unsafe {
+                    ffi::moe_kv_attention_fmt(
+                        ws.q.ptr().offset(qoff).as_ptr(),
+                        ws.sel.ptr().offset(r0 * SELW * 4).as_ptr(),
+                        ws.sel_cnt.ptr().offset(r0 * 4).as_ptr(),
+                        n as i32,
+                        (pos0 + r0) as i32,
+                        table.as_ptr(),
+                        scale,
+                        nsplit,
+                        ws.gate.ptr().offset(qoff).as_ptr(),
+                        ws.attn.ptr().offset(qoff).as_mut_ptr(),
+                        ws.pm.ptr().as_mut_ptr(),
+                        ws.pl.ptr().as_mut_ptr(),
+                        ws.pacc.ptr().as_mut_ptr(),
+                        kb,
+                        vb,
+                        s.raw(),
+                    )
+                },
+                "moe_kv_attention_fmt",
+            );
         }
         if nsplit == 1 && self.opts.mma_attention {
             return ck(
@@ -1669,11 +1854,17 @@ impl SparseAttention {
         // indexer keys
         let idx_fp8 = self.opts.idx_fp8;
         let idx_q4 = self.opts.idx_q4;
+        let idx_tq4 = self.opts.idx_tq4;
         let mut done = 0;
         while done < ng {
             let n = (ng - done).min(1 << 16);
             let sl = &self.seqs[&seq].layers[li];
-            if idx_q4 {
+            if idx_tq4 {
+                let k: Vec<u8> = (0..n * 64).map(|_| (rng.next_u64() >> 56) as u8).collect();
+                let sc: Vec<f32> = (0..n).map(|_| 1.0 / 16.0).collect();
+                memcpy_h2d(sl.idx8.as_ref().unwrap().ptr().offset(done * 64), k.as_ptr(), k.len(), &s)?;
+                memcpy_h2d(sl.idxs.as_ref().unwrap().ptr().offset(done * 4), sc.as_ptr() as *const u8, n * 4, &s)?;
+            } else if idx_q4 {
                 let mut k = vec![0u8; n * 80];
                 for r in k.chunks_mut(80) {
                     for b in r[..64].iter_mut() {
@@ -1696,23 +1887,25 @@ impl SparseAttention {
             sync_at(&s, 1618)?;
             done += n;
         }
-        let mut payload = vec![0u8; BLOCK_BYTES];
+        let mut payload = vec![0u8; self.block_bytes];
+        // K/V bytes: random FP8 codes (|x| < 2) or random TurboQuant codes (every byte is valid), constant scales
+        let ks_off = self.opts.kv_format.offsets().1;
         for b in 0..nb {
-            for v in payload[..KS_OFF_H].iter_mut() {
+            for v in payload[..ks_off].iter_mut() {
                 *v = fp8_byte(&mut rng);
             }
             for i in 0..(2 * BT * 2) {
-                payload[KS_OFF_H + i * 4..KS_OFF_H + i * 4 + 4].copy_from_slice(&(1.0f32 / 128.0).to_le_bytes());
+                payload[ks_off + i * 4..ks_off + i * 4 + 4].copy_from_slice(&(1.0f32 / 128.0).to_le_bytes());
             }
             for i in 0..(BT * 128) {
                 let v = half::bf16::from_f32(rng.uni());
-                payload[HOT_BYTES + 2 * i..HOT_BYTES + 2 * i + 2].copy_from_slice(&v.to_bits().to_le_bytes());
+                payload[self.hot_bytes + 2 * i..self.hot_bytes + 2 * i + 2].copy_from_slice(&v.to_bits().to_le_bytes());
             }
             let r = BlockRef { seq, layer: li as u16, block: b as u32 };
             self.seqs.get_mut(&seq).unwrap().layers[li].blocks.push(BlockMeta::new());
             if (b + 1) * BT <= len {
                 if let Some(w) = self.warm.clock.take_free(r) {
-                    self.warm.slice_mut(w).copy_from_slice(&payload[..WARM_BYTES]);
+                    self.warm.slice_mut(w).copy_from_slice(&payload[..self.hot_bytes]);
                     self.warm.epoch[w as usize] = 0;
                     self.with_meta(r, |m| {
                         m.warm = w as i32;
@@ -1730,7 +1923,7 @@ impl SparseAttention {
                 }
             } else {
                 let slot = self.alloc_hot(r)?;
-                memcpy_h2d(DevPtr(self.hot.ptr(slot)), payload.as_ptr(), HOT_BYTES, &s)?;
+                memcpy_h2d(DevPtr(self.hot.ptr(slot)), payload.as_ptr(), self.hot_bytes, &s)?;
                 sync_at(&s, 1656)?;
                 self.with_meta(r, |m| m.hot = slot as i32);
                 let p = self.hot.ptr(slot);
@@ -1834,7 +2027,7 @@ impl SparseAttention {
             while j < jobs.len() && j - i < 192 {
                 let (a, b) = (jobs[j - 1].3, jobs[j].3);
                 let d = b.1.wrapping_sub(a.1);
-                if a.0 != b.0 || d < HOT_BYTES as u64 || d > BLOCK_BYTES as u64 || (stride != 0 && d != stride) {
+                if a.0 != b.0 || d < self.hot_bytes as u64 || d > self.block_bytes as u64 || (stride != 0 && d != stride) {
                     break;
                 }
                 stride = d;
@@ -1845,6 +2038,7 @@ impl SparseAttention {
         }
         let nthreads = 8usize.min(runs.len()).max(1);
         let next = std::sync::atomic::AtomicUsize::new(0);
+        let hb = self.hot_bytes;
         let cold = &self.cold;
         let warm = &self.warm;
         let jobs_r = &jobs;
@@ -1860,13 +2054,13 @@ impl SparseAttention {
                             let Some(run) = runs_r.get(k) else { break };
                             let js = &jobs_r[run.clone()];
                             let (f0, o0) = js[0].3;
-                            let end = js[js.len() - 1].3 .1 + HOT_BYTES as u64;
+                            let end = js[js.len() - 1].3 .1 + hb as u64;
                             let len = (end - o0) as usize;
                             buf.resize(len, 0);
                             read_at(cold.file(f0), &mut buf, o0)?;
                             for j in js {
                                 let o = (j.3 .1 - o0) as usize;
-                                warm.slice_mut(j.2).copy_from_slice(&buf[o..o + HOT_BYTES]);
+                                warm.slice_mut(j.2).copy_from_slice(&buf[o..o + hb]);
                             }
                             bytes += len as u64;
                         }
@@ -1921,7 +2115,7 @@ impl SparseAttention {
                 let n = pairs.len() / 2;
                 let jb = DeviceBuffer::new(pairs.len() * 8)?;
                 memcpy_h2d(jb.ptr(), pairs.as_ptr() as *const u8, pairs.len() * 8, s)?;
-                ck(unsafe { ffi::moe_kv_copy_blocks(jb.ptr().as_ptr() as *const u64, n as i32, HOT_BYTES as i32, s.raw()) }, "moe_kv_copy_blocks")?;
+                ck(unsafe { ffi::moe_kv_copy_blocks(jb.ptr().as_ptr() as *const u64, n as i32, self.hot_bytes as i32, s.raw()) }, "moe_kv_copy_blocks")?;
                 sync_at(s, 1847)?;
                 rep.promoted = n;
             }
@@ -1987,8 +2181,8 @@ impl SparseAttention {
         sync_at(&self.copy, 1909)?;
         moe_api::cuda::device_synchronize().map_err(|e| anyhow!(e))?;
         let mut bad = Vec::new();
-        let mut hb = vec![0u8; HOT_BYTES];
-        let mut cb = vec![0u8; BLOCK_BYTES];
+        let mut hb = vec![0u8; self.hot_bytes];
+        let mut cb = vec![0u8; self.block_bytes];
         for li in 0..self.layer_ids.len() {
             let sl = &self.seqs[&seq].layers[li];
             let nb = sl.blocks.len();
@@ -2017,16 +2211,16 @@ impl SparseAttention {
                 }
                 let mut copies: Vec<(&str, Vec<u8>)> = Vec::new();
                 if m.hot >= 0 {
-                    memcpy_d2h(hb.as_mut_ptr(), DevPtr(self.hot.ptr(m.hot as u32)), HOT_BYTES, &s)?;
+                    memcpy_d2h(hb.as_mut_ptr(), DevPtr(self.hot.ptr(m.hot as u32)), self.hot_bytes, &s)?;
                     sync_at(&s, 1943)?;
                     copies.push(("hot", hb.clone()));
                 }
                 if m.warm >= 0 {
-                    copies.push(("warm", self.warm.slice(m.warm as u32)[..HOT_BYTES].to_vec()));
+                    copies.push(("warm", self.warm.slice(m.warm as u32)[..self.hot_bytes].to_vec()));
                 }
                 if let Some(loc) = m.cold {
-                    self.cold.read(loc, &mut cb[..HOT_BYTES])?;
-                    copies.push(("cold", cb[..HOT_BYTES].to_vec()));
+                    self.cold.read(loc, &mut cb[..self.hot_bytes])?;
+                    copies.push(("cold", cb[..self.hot_bytes].to_vec()));
                 }
                 for i in 1..copies.len() {
                     if copies[i].1 != copies[0].1 {
@@ -2090,13 +2284,13 @@ impl SparseAttention {
         Ok(())
     }
 
-    /// Full BLOCK_BYTES payload of a complete block: HOT part from RAM / NVMe, raw indexer keys from the
+    /// Full self.block_bytes payload of a complete block: HOT part from RAM / NVMe, raw indexer keys from the
     /// staging ring / raw-key file (zeros for `synth_fill` blocks, which have none).
     fn read_payload(&mut self, m: &BlockMeta, buf: &mut [u8]) -> Result<()> {
         if m.warm >= 0 {
-            buf[..HOT_BYTES].copy_from_slice(self.warm.slice(m.warm as u32));
+            buf[..self.hot_bytes].copy_from_slice(self.warm.slice(m.warm as u32));
         } else if let Some(loc) = m.cold {
-            self.cold.read(loc, &mut buf[..HOT_BYTES])?;
+            self.cold.read(loc, &mut buf[..self.hot_bytes])?;
         } else {
             bail!("block has no RAM/NVMe copy")
         }
@@ -2107,11 +2301,11 @@ impl SparseAttention {
                 self.wb_synced = self.wb_epoch;
             }
             let src = unsafe { std::slice::from_raw_parts(self.raw_stage.as_ptr().add(m.rstage as usize * RAW_BYTES), RAW_BYTES) };
-            buf[HOT_BYTES..BLOCK_BYTES].copy_from_slice(src);
+            buf[self.hot_bytes..self.block_bytes].copy_from_slice(src);
         } else if let Some(loc) = m.raw {
-            self.cold.read(loc, &mut buf[HOT_BYTES..BLOCK_BYTES])?;
+            self.cold.read(loc, &mut buf[self.hot_bytes..self.block_bytes])?;
         } else {
-            buf[HOT_BYTES..BLOCK_BYTES].fill(0);
+            buf[self.hot_bytes..self.block_bytes].fill(0);
         }
         Ok(())
     }
@@ -2131,14 +2325,15 @@ impl SparseAttention {
         let row8 = self.idx_row8();
         let nb = len.div_ceil(BT);
         let header_bytes = 4096usize;
-        let layer_bytes = (ng * idx_row).div_ceil(4096) * 4096 + nb * BLOCK_BYTES;
+        let layer_bytes = (ng * idx_row).div_ceil(4096) * 4096 + nb * self.block_bytes;
         let f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).read(true).open(path).with_context(|| format!("{path:?}"))?;
         // MRoPE group-start positions (multimodal prefixes) after the layer sections
         let gpos: Option<Vec<[i32; 3]>> = self.seqs[&seq].gpos.as_ref().map(|g| g[..len.div_ceil(4).min(g.len())].to_vec());
         let gpos_off = header_bytes + nl * layer_bytes;
         let hdr = serde_json::json!({
             "magic": "MOEKV1", "len": len, "layers": self.layer_ids, "idx_fp8": self.opts.idx_fp8, "idx_q4": self.opts.idx_q4,
-            "block_bytes": BLOCK_BYTES, "layer_bytes": layer_bytes, "header_bytes": header_bytes,
+            "idx_tq4": self.opts.idx_tq4, "kv_format": self.opts.kv_format.name(),
+            "block_bytes": self.block_bytes, "layer_bytes": layer_bytes, "header_bytes": header_bytes,
             "rope_scaling": self.rope.attention_scaling,
             "gpos_groups": gpos.as_ref().map(|g| g.len()), "gpos_off": gpos_off,
         })
@@ -2149,13 +2344,13 @@ impl SparseAttention {
         }
         hb.resize(header_bytes, b' ');
         write_at(&f, &hb, 0)?;
-        let mut buf = vec![0u8; BLOCK_BYTES];
+        let mut buf = vec![0u8; self.block_bytes];
         for li in 0..nl {
             let base = (header_bytes + li * layer_bytes) as u64;
             // compressed indexer keys
             let sl = &self.seqs[&seq].layers[li];
             let mut idx = vec![0u8; ng * idx_row];
-            if self.opts.idx_fp8 || self.opts.idx_q4 {
+            if self.idx8_mode() {
                 memcpy_d2h(idx.as_mut_ptr(), sl.idx8.as_ref().unwrap().ptr(), ng * row8, &s)?;
                 memcpy_d2h(unsafe { idx.as_mut_ptr().add(ng * row8) }, sl.idxs.as_ref().unwrap().ptr(), ng * 4, &s)?;
             } else {
@@ -2169,22 +2364,22 @@ impl SparseAttention {
             let mut b0 = 0;
             while b0 < nb {
                 let n = (nb - b0).min(PB);
-                buf.resize(n * BLOCK_BYTES, 0);
+                buf.resize(n * self.block_bytes, 0);
                 for k in 0..n {
                     let b = b0 + k;
                     let m = self.seqs[&seq].layers[li].blocks[b];
-                    let dst = &mut buf[k * BLOCK_BYTES..(k + 1) * BLOCK_BYTES];
+                    let dst = &mut buf[k * self.block_bytes..(k + 1) * self.block_bytes];
                     if m.complete {
                         self.read_payload(&m, dst)?;
                     } else {
                         let sl = &self.seqs[&seq].layers[li];
-                        memcpy_d2h(dst.as_mut_ptr(), DevPtr(self.hot.ptr(m.hot as u32)), HOT_BYTES, &s)?;
+                        memcpy_d2h(dst.as_mut_ptr(), DevPtr(self.hot.ptr(m.hot as u32)), self.hot_bytes, &s)?;
                         let ring = sl.ring.ptr().offset(((b * BT) & (RING - 1)) * 256);
-                        memcpy_d2h(unsafe { dst.as_mut_ptr().add(HOT_BYTES) }, ring, RAW_BYTES, &s)?;
+                        memcpy_d2h(unsafe { dst.as_mut_ptr().add(self.hot_bytes) }, ring, RAW_BYTES, &s)?;
                         sync_at(&s, 2106)?;
                     }
                 }
-                write_at(&f, &buf, boff + (b0 * BLOCK_BYTES) as u64)?;
+                write_at(&f, &buf, boff + (b0 * self.block_bytes) as u64)?;
                 b0 += n;
             }
         }
@@ -2210,9 +2405,21 @@ impl SparseAttention {
         if layers != self.layer_ids
             || h["idx_fp8"].as_bool() != Some(self.opts.idx_fp8)
             || h["idx_q4"].as_bool().unwrap_or(false) != self.opts.idx_q4
-            || h["block_bytes"].as_u64() != Some(BLOCK_BYTES as u64)
+            || h["idx_tq4"].as_bool().unwrap_or(false) != self.opts.idx_tq4
+            || h["kv_format"].as_str().unwrap_or("fp8") != self.opts.kv_format.name()
+            || h["block_bytes"].as_u64() != Some(self.block_bytes as u64)
         {
-            bail!("prefix file layout does not match this SparseAttention");
+            bail!(
+                "prefix file layout does not match this SparseAttention (file: kv_format {}, idx_fp8 {}, idx_q4 {}, idx_tq4 {}; engine: {}, {}, {}, {})",
+                h["kv_format"].as_str().unwrap_or("fp8"),
+                h["idx_fp8"],
+                h["idx_q4"].as_bool().unwrap_or(false),
+                h["idx_tq4"].as_bool().unwrap_or(false),
+                self.opts.kv_format.name(),
+                self.opts.idx_fp8,
+                self.opts.idx_q4,
+                self.opts.idx_tq4
+            );
         }
         if len > self.opts.max_context {
             bail!("prefix longer than max_context");
@@ -2225,7 +2432,7 @@ impl SparseAttention {
         let idx_row = self.idx_row_file();
         let row8 = self.idx_row8();
         let nb = len.div_ceil(BT);
-        let mut buf = vec![0u8; BLOCK_BYTES];
+        let mut buf = vec![0u8; self.block_bytes];
         for li in 0..self.layer_ids.len() {
             let base = (header_bytes + li * layer_bytes) as u64;
             self.ensure_capacity(seq, li, nb.max(1), ng + 1, &s)?;
@@ -2233,7 +2440,7 @@ impl SparseAttention {
             read_at(&f, &mut idx, base)?;
             {
                 let sl = &self.seqs[&seq].layers[li];
-                if self.opts.idx_fp8 || self.opts.idx_q4 {
+                if self.idx8_mode() {
                     memcpy_h2d(sl.idx8.as_ref().unwrap().ptr(), idx.as_ptr(), ng * row8, &s)?;
                     memcpy_h2d(sl.idxs.as_ref().unwrap().ptr(), unsafe { idx.as_ptr().add(ng * row8) }, ng * 4, &s)?;
                 } else {
@@ -2245,18 +2452,19 @@ impl SparseAttention {
             for b in 0..nb {
                 let r = BlockRef { seq, layer: li as u16, block: b as u32 };
                 self.seqs.get_mut(&seq).unwrap().layers[li].blocks.push(BlockMeta::new());
-                let off = boff + (b * BLOCK_BYTES) as u64;
+                let off = boff + (b * self.block_bytes) as u64;
                 if (b + 1) * BT <= len {
+                    let hb = self.hot_bytes as u64;
                     self.with_meta(r, |m| {
                         m.cold = Some((fid, off));
-                        m.raw = Some((fid, off + HOT_BYTES as u64));
+                        m.raw = Some((fid, off + hb));
                         m.complete = true;
                     });
                     self.set_table(seq, li, b, 0);
                 } else {
                     read_at(&f, &mut buf, off)?;
                     let slot = self.alloc_hot(r)?;
-                    memcpy_h2d(DevPtr(self.hot.ptr(slot)), buf.as_ptr(), HOT_BYTES, &s)?;
+                    memcpy_h2d(DevPtr(self.hot.ptr(slot)), buf.as_ptr(), self.hot_bytes, &s)?;
                     sync_at(&s, 2182)?;
                     self.with_meta(r, |m| m.hot = slot as i32);
                     let p = self.hot.ptr(slot);
@@ -2266,7 +2474,7 @@ impl SparseAttention {
             // compression tail (raw indexer keys of positions [4*ng, len))
             if len % 4 != 0 {
                 let b = (ng * 4) / BT;
-                read_at(&f, &mut buf, boff + (b * BLOCK_BYTES) as u64)?;
+                read_at(&f, &mut buf, boff + (b * self.block_bytes) as u64)?;
                 self.restore_ring(seq, li, ng * 4, len, b, &buf, &s)?;
             }
             self.seqs.get_mut(&seq).unwrap().layers[li].len = len;
@@ -2285,7 +2493,7 @@ impl SparseAttention {
         let sl = &self.seqs[&seq].layers[li];
         for p in p0..p1 {
             debug_assert_eq!(p / BT, b);
-            let src = &payload[HOT_BYTES + (p % BT) * 256..HOT_BYTES + (p % BT) * 256 + 256];
+            let src = &payload[self.hot_bytes + (p % BT) * 256..self.hot_bytes + (p % BT) * 256 + 256];
             memcpy_h2d(sl.ring.ptr().offset((p & (RING - 1)) * 256), src.as_ptr(), 256, s)?;
         }
         sync_at(s, 2213)?;
@@ -2359,7 +2567,107 @@ impl SparseAttention {
     }
 }
 
+impl SparseAttention {
+    /// Several sequences' decode rows through one layer (round 3, multi-sequence decode). All projections and
+    /// selections are issued first, then at most ONE host sync reads back the selections of the sequences that have
+    /// NVMe-only blocks, then the attention launches follow. Results equal calling `forward` per item in order.
+    /// Items with more than MAX_TQ (8) tokens or MRoPE state take the per-item path.
+    pub fn forward_multi_impl(&mut self, layer: usize, items: &[AttnItem], stream: &Stream) -> Result<()> {
+        let li = self.li(layer)?;
+        let fast = items.len() > 1
+            && items.iter().all(|it| {
+                it.x.n_tokens >= 1
+                    && it.x.n_tokens <= MAX_TQ.min(self.opts.chunk)
+                    && self.seqs.get(&it.seq).is_some_and(|q| q.gpos.is_none())
+            })
+            && {
+                let mut ids: Vec<SeqId> = items.iter().map(|i| i.seq).collect();
+                ids.sort();
+                ids.windows(2).all(|w| w[0] != w[1])
+            };
+        if !fast {
+            for it in items {
+                self.forward_impl(it.seq, layer, it.x, it.pos0, None, it.out, stream)?;
+            }
+            return Ok(());
+        }
+        for it in items {
+            if it.x.dim != self.cfg.hidden_size {
+                bail!("hidden dim mismatch");
+            }
+            let cur = self.seqs[&it.seq].layers[li].len;
+            if it.pos0 != cur {
+                bail!("layer {layer}: pos0 {} != cached length {cur} (truncate first)", it.pos0);
+            }
+            if it.pos0 + it.x.n_tokens > self.opts.max_context {
+                bail!("sequence exceeds max_context {}", self.opts.max_context);
+            }
+        }
+        while self.mslots.len() < items.len() {
+            self.mslots.push(MultiSlot::new()?);
+        }
+        let hrow = MAX_TQ * (SELW + 1) * 4;
+        if self.mhost.as_ref().map_or(true, |h| h.len() < items.len() * hrow) {
+            self.mhost = Some(PinnedBuffer::new(items.len() * hrow)?);
+        }
+        self.chunk_rpos = false;
+        self.chunk_gpos = false;
+        let mut states = Vec::with_capacity(items.len());
+        let mut readback = vec![false; items.len()];
+        for (i, it) in items.iter().enumerate() {
+            let t = it.x.n_tokens;
+            self.swap_slot(i);
+            let r = self.chunk_pre(it.seq, li, it.x.ptr, t, it.pos0, stream);
+            self.swap_slot(i);
+            states.push(r?);
+        }
+        // read back the selections of every item that has NVMe-only blocks now (after all write-backs of this step)
+        for (i, it) in items.iter().enumerate() {
+            if self.seqs[&it.seq].layers[li].n_cold > 0 {
+                let t = it.x.n_tokens;
+                let hs = unsafe { self.mhost.as_ref().unwrap().as_ptr().add(i * hrow) };
+                memcpy_d2h(hs, self.mslots[i].sel.ptr(), t * SELW * 4, stream)?;
+                memcpy_d2h(unsafe { hs.add(t * SELW * 4) }, self.mslots[i].sel_cnt.ptr(), t * 4, stream)?;
+                readback[i] = true;
+            }
+        }
+        if readback.iter().any(|&b| b) {
+            self.stats.sync_selects += 1;
+            sync_at(stream, 2460)?;
+            self.wb_synced = self.wb_epoch;
+        }
+        for (i, (it, st)) in items.iter().zip(states).enumerate() {
+            let t = it.x.n_tokens;
+            let host = if readback[i] {
+                let hs = unsafe { self.mhost.as_ref().unwrap().as_ptr().add(i * hrow) };
+                Some(unsafe { std::slice::from_raw_parts(hs as *const i32, t * (SELW + 1)) }.to_vec())
+            } else {
+                None
+            };
+            self.swap_slot(i);
+            // a later item's write-back may have pushed one of this item's blocks to NVMe: chunk_post re-checks
+            // n_cold and reads the selection back itself in that (rare) case
+            let r = self.chunk_post(it.seq, li, t, it.pos0, it.out, stream, st, host);
+            self.swap_slot(i);
+            r?;
+        }
+        Ok(())
+    }
+
+    fn swap_slot(&mut self, i: usize) {
+        let m = &mut self.mslots[i];
+        std::mem::swap(&mut self.ws.q, &mut m.q);
+        std::mem::swap(&mut self.ws.gate, &mut m.gate);
+        std::mem::swap(&mut self.ws.sel, &mut m.sel);
+        std::mem::swap(&mut self.ws.sel_cnt, &mut m.sel_cnt);
+    }
+}
+
 impl FullAttention for SparseAttention {
+    fn forward_multi(&mut self, layer: usize, items: &[AttnItem], stream: &Stream) -> Result<()> {
+        self.forward_multi_impl(layer, items, stream)
+    }
+
     fn forward(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, out: DevPtr, stream: &Stream) -> Result<()> {
         self.forward_impl(seq, layer, x, pos0, None, out, stream)
     }
@@ -2461,7 +2769,7 @@ impl FullAttention for SparseAttention {
                 let b = gpos / BT;
                 let m = self.seqs[&seq].layers[li].blocks[b];
                 if m.complete {
-                    let mut buf = vec![0u8; BLOCK_BYTES];
+                    let mut buf = vec![0u8; self.block_bytes];
                     self.read_payload(&m, &mut buf)?;
                     self.restore_ring(seq, li, gpos, len, b, &buf, &s)?;
                 }
@@ -2480,11 +2788,11 @@ impl FullAttention for SparseAttention {
                 let r = BlockRef { seq, layer: li as u16, block: b as u32 };
                 let m = *self.meta(r);
                 if m.hot < 0 {
-                    let mut buf = vec![0u8; BLOCK_BYTES];
+                    let mut buf = vec![0u8; self.block_bytes];
                     self.read_payload(&m, &mut buf)?;
                     let slot = self.alloc_hot(r)?;
                     self.flush_tables(&s)?;
-                    memcpy_h2d(DevPtr(self.hot.ptr(slot)), buf.as_ptr(), HOT_BYTES, &s)?;
+                    memcpy_h2d(DevPtr(self.hot.ptr(slot)), buf.as_ptr(), self.hot_bytes, &s)?;
                     sync_at(&s, 2410)?;
                     self.with_meta(r, |m| m.hot = slot as i32);
                     let p = self.hot.ptr(slot);

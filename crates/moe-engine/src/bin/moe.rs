@@ -16,10 +16,23 @@
 //!   --save-prefix BASE (prefill all but the last prompt token once, persist model state + KV to BASE.*)
 //!   --load-prefix BASE (every run starts from the persisted prefix instead of prefilling it)
 //!   --kv-auto on|off (RAM tier sized to hold max-context) --kv-warm on|off (tier warm-up after prefill / load)
+//!   --state-ring N (DeltaNet state ring slots, default 4; 2 = less VRAM per sequence, spec k <= 1) --kv-seqs N (size
+//!   the automatic KV RAM tier for N sequences of --max-context) --kv-promote N (RAM->VRAM promotions per layer step;
+//!   0 = zero-copy only) --kv-promote-quota on|off (per-sequence hot-pool quota with many sequences)
+//!   --long-concurrency (preset: tq4 KV + tq4 indexer keys, --state-ring 2, --hot-blocks 12288, --max-context >= 300000;
+//!   put it before flags it should not override; `moe serve` also sizes the KV RAM tier for --max-batch sequences)
+//!   moe serve --adopt-prefix BASE: every request starts from a saved prefix (prompts must extend it; /v1/completions
+//!   with token ids)
+//!   --batch-mtp on|off (MTP shadow pass in multi-sequence steps; off = faster, batched sequences stop drafting)
 //!   --kv-idx-fp8 auto|on|off (FP8 indexer keys; auto = FP8 beyond 2M)
+//!   --kv-dtype fp8|k8v4|k8v3|k5v4|tq4|k4v3|tq3 (K/V storage: FP8 or TurboQuant K/V bits; default fp8)
+//!   --kv-idx-tq4 off|on|scan (TurboQuant 4-bit indexer keys; scan = bf16 keys + tq4 rerank/shadow scan copy)
 //!   --spec-impl fast|m6 (greedy MTP loop with device argmax + measured-cost adaptive k (default), or M6's
 //!   Generation) --draft-rows N (greedy drafts score only the first N vocabulary rows; 0 = all)
 //!   --draft-vocab BASE,CAP (greedy drafts score ids < BASE plus context tokens, at most CAP ids)
+//!   --concurrency 1,2,4,8 (round 3: multi-sequence decode benchmark per batch size, --max-new steps each;
+//!   --bench-ctx N = N-token context per sequence (default short chat prompts); --batch-check = compare every
+//!   batched sequence with running it alone; --bench-warmup N untimed steps)
 use anyhow::{Context, Result, anyhow, bail};
 use moe_api::CausalLm;
 use moe_core::{ChatMessage, QwenTokenizer};
@@ -55,6 +68,14 @@ struct Run {
     spec_m6: bool,
     draft_rows: usize,
     draft_vocab: Option<(usize, usize)>,
+    /// round 3: multi-sequence decode benchmark, one entry per batch size to run (e.g. 1,2,4,8)
+    concurrency: Vec<usize>,
+    /// round 3: context length of each benchmark sequence (0 = short chat prompts)
+    bench_ctx: usize,
+    /// round 3: compare every batched sequence against running it alone (teacher-forced logits + free run)
+    batch_check: bool,
+    /// round 3: decode steps not timed before the measurement (graph capture, cache warm-up)
+    bench_warmup: usize,
 }
 
 const NEEDLE: &str = "velvet-otter-4721";
@@ -102,9 +123,26 @@ fn parse_engine_flag(o: &mut EngineOptions, a: &str, it: &mut dyn Iterator<Item 
         "--kv-auto" => o.kv_auto = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--kv-idx-fp8" => o.kv_idx_fp8 = parse_kind(&v(a)?, &[("auto", None), ("on", Some(true)), ("off", Some(false))])?,
         "--kv-idx-shadow" => o.kv_idx_shadow = v(a)?.parse()?,
+        "--kv-dtype" => o.kv_format = v(a)?.parse()?,
+        "--long-concurrency" => {
+            // preset for many concurrent long sequences (round 3: 262K x 8 measured 117.8 tok/s aggregate): 4-bit
+            // KV + indexer keys, half-size state ring (spec k <= 1), double hot pool (same VRAM), 300K context
+            o.kv_format = moe_kv::KvFormat::Tq4;
+            o.kv_idx_tq4 = 1;
+            o.state_ring = 2;
+            o.hot_blocks = 12288;
+            o.max_context = o.max_context.max(300_000);
+            o.kv_promote_quota = true;
+        }
+        "--kv-idx-tq4" => o.kv_idx_tq4 = parse_kind(&v(a)?, &[("off", 0u8), ("on", 1), ("scan", 2)])?,
         "--kv-idx-rerank" => o.kv_idx_rerank = parse_kind(&v(a)?, &[("auto", None), ("on", Some(true)), ("off", Some(false))])?,
         "--kv-warm" => o.kv_warm = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--hot-blocks" => o.hot_blocks = v(a)?.parse()?,
+        "--state-ring" => o.state_ring = v(a)?.parse()?,
+        "--kv-seqs" => o.kv_seqs = v(a)?.parse()?,
+        "--batch-mtp" => o.batch_mtp = parse_kind(&v(a)?, &[("off", false), ("on", true)])?,
+        "--kv-promote" => o.kv_promote = Some(v(a)?.parse()?),
+        "--kv-promote-quota" => o.kv_promote_quota = parse_kind(&v(a)?, &[("off", false), ("on", true)])?,
         "--warm-blocks" => o.warm_blocks = v(a)?.parse()?,
         "--chunk" => o.chunk = v(a)?.parse()?,
         "--slots" => o.naive_slots = v(a)?.parse()?,
@@ -141,7 +179,7 @@ fn main() -> Result<()> {
         _ => {}
     }
     let mut o = EngineOptions::default();
-    let mut r = Run { max_new: 64, raw: false, effort: None, spec: 0, temperature: 0.0, prompt: vec![], prompt_file: None, prompt_ids: None, dump: None, force: None, bench_prefill: vec![], repeat: 1, ids: false, fixed_k: false, draft_cost: 0.11, verify_cost: 0.15, images: vec![], long: 0, needle_depth: 0.5, ignore_eos: false, save_prefix: None, load_prefix: None, spec_m6: false, draft_rows: 0, draft_vocab: None };
+    let mut r = Run { max_new: 64, raw: false, effort: None, spec: 0, temperature: 0.0, prompt: vec![], prompt_file: None, prompt_ids: None, dump: None, force: None, bench_prefill: vec![], repeat: 1, ids: false, fixed_k: false, draft_cost: 0.11, verify_cost: 0.15, images: vec![], long: 0, needle_depth: 0.5, ignore_eos: false, save_prefix: None, load_prefix: None, spec_m6: false, draft_rows: 0, draft_vocab: None, concurrency: vec![], bench_ctx: 0, batch_check: false, bench_warmup: 8 };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         if parse_engine_flag(&mut o, &a, &mut it)? {
@@ -178,6 +216,10 @@ fn main() -> Result<()> {
                 r.draft_vocab = Some((b, c));
             }
             "--load-prefix" => r.load_prefix = Some(v(&a)?),
+            "--concurrency" => r.concurrency = v(&a)?.split(',').map(|x| x.trim().parse()).collect::<Result<_, _>>()?,
+            "--bench-ctx" => r.bench_ctx = parse_count(&v(&a)?)?,
+            "--batch-check" => r.batch_check = true,
+            "--bench-warmup" => r.bench_warmup = v(&a)?.parse()?,
             "--ids" => r.ids = true,
             "--fixed-k" => r.fixed_k = true,
             "--spec-cost" => {
@@ -195,6 +237,9 @@ fn main() -> Result<()> {
     }
     if r.spec > 0 && !o.mtp {
         bail!("--spec needs --mtp on");
+    }
+    if r.spec >= o.state_ring {
+        bail!("--spec {} needs --state-ring >= {} (rollback depth = ring - 1)", r.spec, r.spec + 1);
     }
     let tok = QwenTokenizer::from_dir(&o.model_dir)?;
     let text = match &r.prompt_file {
@@ -220,6 +265,9 @@ fn main() -> Result<()> {
     eprintln!("[moe] {}", memory_line(&eng));
     if !r.bench_prefill.is_empty() {
         return bench_prefill(&mut eng, &tok, &r.bench_prefill);
+    }
+    if !r.concurrency.is_empty() {
+        return moe_engine::batchbench::run(&mut eng, &tok, &r.concurrency, r.max_new, r.bench_ctx, r.batch_check, r.bench_warmup, r.effort.as_deref(), r.load_prefix.as_deref());
     }
     let mut stops: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|s| tok.token_id(s)).collect();
     if let Some(e) = eng.config().eos_token_id {
@@ -546,10 +594,16 @@ fn serve(args: &[String]) -> Result<()> {
     let mut o = EngineOptions::default();
     let mut it = args.iter().cloned();
     let mut rest = Vec::new();
+    let mut adopt: Option<String> = None;
     while let Some(a) = it.next() {
         if a == "--" {
             rest.extend(it.by_ref());
             break;
+        }
+        if a == "--adopt-prefix" {
+            // every request sequence starts from this persisted prefix (moe --save-prefix); prompts must extend it
+            adopt = Some(it.next().ok_or_else(|| anyhow!("--adopt-prefix needs a value"))?);
+            continue;
         }
         if !parse_engine_flag(&mut o, &a, &mut it)? {
             bail!("unknown engine flag {a} (put moe-serve flags after --)");
@@ -559,10 +613,18 @@ fn serve(args: &[String]) -> Result<()> {
     if sa.model_dir.is_none() {
         sa.model_dir = Some(o.model_dir.clone());
     }
+    // size the automatic KV RAM tier for --max-batch sequences of --max-context (capped by available RAM at
+    // load); an explicit --kv-seqs wins
+    if o.kv_seqs == 1 {
+        o.kv_seqs = sa.max_batch.max(1);
+    }
     if !o.mtp {
         sa.spec = false;
     }
-    let eng = MoeEngine::load(o)?;
+    let mut eng = MoeEngine::load(o)?;
+    if let Some(b) = adopt {
+        eng.adopt_prefix = Some(b.into());
+    }
     eprintln!("[moe] {}", memory_line(&eng));
     moe_serve::setup::serve_blocking(&sa, Some(Box::new(eng)))
 }

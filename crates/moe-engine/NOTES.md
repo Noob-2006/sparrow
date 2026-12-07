@@ -360,3 +360,135 @@ over all chunks) would need passes far larger than 8K tokens.
   plus ~2-3 ms of indexer/attention at 1M. Not done this round: HC kernel fusion, expert gate_up+down merge,
   batched expert reads across verify tokens, a draft that reuses the target's routing, CUDA graphs over the
   attention layers.
+
+## Round 3 (C, 2026-12-07): concurrency — multi-sequence decode, continuous batching, 262K × B
+
+**Design.**
+* **moe-core:** `Qwen4Model::forward_batch(items, Argmax|Logits)` runs one step for up to `MAX_BATCH_ROWS` = 8
+  rows across several sequences. Each item is (seq, t ≥ 1 tokens), so mixed rows are allowed.
+  * Over all rows at once: the dense GEMVs, the device-side MoE dispatch (union of experts, each read once), the
+    final mix and lm_head.
+  * New kernels `conv1d_batch` / `deltanet_scan_batch` read each sequence's state ring, row range and position
+    from a device `BatchSeq` table. The table is written once per step, so the per-layer CUDA graphs replay for
+    any set of sequences with the same row layout (graph key = row signature).
+  * Full attention: one `FullAttention::forward_multi` call per layer for all sequences. moe-kv (Q) selects for
+    every sequence first, then synchronizes at most once per layer, and only when NVMe-only blocks are selected.
+  * The MTP shadow pass is batched too (`--batch-mtp off` skips it; measured no gain).
+  * Per-sequence rollback on error.
+* **moe-engine:**
+  * `MoeEngine::forward_batch`. The temporal predictor observes the union of all rows' experts when B > 1.
+  * New flags:
+    * `--state-ring N`: 2 halves the linear-attention VRAM per sequence; spec k ≤ ring − 1 is enforced.
+    * `--kv-seqs N`: size the automatic KV RAM tier for N sequences.
+    * `--kv-promote N` / `--kv-promote-quota on|off`: the quota is moe-kv's per-sequence hot-pool share,
+      default on. It only acts with more than one sequence.
+  * `import_seq` now accepts a state saved with another state_ring, so prefixes saved with ring 4 load with ring
+    2 (test `tiny_import_seq_other_state_ring`).
+  * `moe --concurrency 1,2,4,8 [--bench-ctx N] [--load-prefix BASE] [--batch-check]` prints per-sequence and
+    aggregate tok/s, TTFT, the memory plan and moe-kv per-step counters.
+* **moe-serve:** continuous batching.
+  * Requests join and leave between steps.
+  * One prefill chunk per loop iteration: `--prefill-chunk`, whole prompt when nothing is decoding.
+  * Batched decode in groups of `--max-batch`.
+  * Cancellation, stop, max_tokens and the 503 queue limit still work. The queue limit counts waiting requests.
+  * MTP speculation only while ≤ `--spec-max-active` (1) requests decode; otherwise batched plain steps. Batched
+    spec measured only about +15% at B=2.
+  * `SpecLm::max_rollback` caps k.
+  * `MOE_SERVE_DEBUG=1` prints the time split of the loop.
+
+**Speed** (aggregate tok/s, per-sequence in brackets; RTX 4060 Ti 16 GB, shared machine ±10–15 %; MTP off in the
+batch, greedy):
+
+| context per sequence | B=1 | B=2 | B=4 | B=8 |
+|---|---|---|---|---|
+| short (40 tok), FP8 KV | 54.9–57.5 | 71.5 (35.7) | 78.9–109.5 | 96.5–117.4 (12–14.7) |
+| short, MTP layer on (shadow pass batched) | 54.3 | – | – | 113.9 (14.2) |
+| 32K, FP8 KV, ring 4, no quota (old) | 48.1 | 74.7 (37.3) | 64.8 (16.2) | 43.3 (5.4) |
+| **262,400**, FP8 KV, bf16 idx keys, ring 2, quota | 45.8 | 68.2 (34.1) | **86.3 (21.6)** | RAM-bound |
+| **262,400**, TQ4 KV + TQ4 idx keys, hot 12288, ring 2, quota | 44.3 | 70.2 (35.1) | 91.4 (22.9) | **117.8 (14.7)** |
+
+* **262K setup:**
+  * Q's saved prefix (261,257 tokens, `fast\q3_p262k_{fp8,tq4i}`) is loaded once per sequence.
+  * Each sequence then prefills its own 1,143-token suffix (rotated README filler + question), giving
+    262,400 tokens per sequence.
+  * The warm tier holds all sequences: `--kv-seqs 4` = 12.5 GB FP8, `--kv-seqs 8` = 12.7 GB TQ4. 0 sync
+    selects and 0 NVMe loads per step.
+  * TQ4 quality at 262K is Q's measurement: needle found; KL vs FP8 0.011–0.013 against a noise floor of 0.0012.
+* **What fixed long-context B ≥ 4** (261K, 48 steps):
+  * Spill to NVMe made every attention call synchronize: the 32K row above, with a 288K warm tier for 8 × 32K.
+    Fix: size the warm tier, plus `forward_multi`.
+  * Hot-pool promotion thrash: 4,400 promotions per step at 32K B=8.
+    * FP8 B=4: default 65.6, zero-copy only (`--kv-promote 0`) 71.2, quota **76.2**.
+    * TQ4 B=8: default 85.4, quota **104.5**.
+  * The quota is now the default.
+* **B=1 regression vs round 2e** (essay prompt, 300 tokens, best of 2 × `--repeat 2`):
+  * Plain 57.0 vs 58.6 (−2.7 %, within noise).
+  * `--spec 3` 68.1 vs 72.1 (−5.5 %, inside the ±10 % MTP swing). Not interleaved with the 2e binary.
+  * The solo path is unchanged, apart from the graph key now including the state-ring address.
+
+**Memory per sequence and max B** (after load about 3.0 GB VRAM is free with the 9.66 GB expert cache; about
+15 GB RAM is usable for the KV tier):
+
+| per sequence at 262K | VRAM | RAM (warm tier) | max B |
+|---|---|---|---|
+| FP8 KV, bf16 idx + FP8 rerank copy, ring 4 (defaults) | 0.27 + 0.01 + 0.25 = 0.53 GB | 2.73 GB (3.0 with MTP layer) | 4–5 (RAM) |
+| FP8 KV, ring 2 (as measured) | 0.14 + 0.01 + 0.25 = 0.40 GB | 2.73 GB | 4–5 (RAM; measured 4) |
+| TQ4 KV + TQ4 idx, ring 2 (as measured) | 0.14 + 0.01 + 0.045 = 0.20 GB | 1.39 GB | 8 (engine cap; VRAM ~13, RAM ~10) |
+
+* The VRAM hot pool is shared: 6144 × 66,560 B FP8, or 12288 × 33,792 B TQ4, both about 0.41 GB.
+* At B=8 × 262K TQ4 the device sat at 15.9 of 17.2 GB.
+* The bench prints this plan, counting the already-allocated KV tier as room.
+
+**Correctness (real model, short prompts, 32 steps).** The noise floor is solo vs solo of the same sequence
+(CPU/GPU expert placement and atomics order differ between runs).
+
+| | B=2 | B=4 | B=8 |
+|---|---|---|---|
+| noise floor solo vs solo: argmax / KL mean | 30/32 / 0.047 | 29/32 / 0.026 | 30/32 / 0.062 |
+| teacher-forced batched vs solo: argmax / KL mean (worst) | 63/64 / 0.035 (1.20) | 121/128 = 94.5 % / 0.035 (1.02) | 241/256 = 94.1 % / 0.036 (1.30) |
+
+* Batched agreement is within the solo-vs-solo noise. The ≥ 99 % gate is not met, because the solo path itself
+  only reaches 91–94 % against itself.
+* The tiny model is bit-identical: batched logits equal solo, with graphs on and off, mixed t and rollback.
+* **Bug found and fixed:** solo decode graphs were keyed on the conv-ring address only. A re-created sequence
+  could get the same conv ring with a different DeltaNet ring, so a stale graph caused CUDA error 700 when solo
+  decoding followed a batch. The key now covers both rings, and `free_seq` evicts that sequence's graphs.
+
+**Server on the real model** (`moe serve -- --max-batch 8`):
+* 8 staggered streaming requests (0.3 s apart, 128 tokens) plus 1 cancelled after 8 chunks:
+  * 7 completed, 1 cancelled (`requests_cancelled_total` 1).
+  * TTFT mean 0.92 s, max 1.11 s under load (solo 0.22 s).
+  * 48 tokens/s aggregate.
+* Burst of 12 with `--max-batch 4 --max-queue 2`: 9 × 503, 3 completed.
+
+**Server at 262K × 8** (`moe serve --long-concurrency --adopt-prefix fast\q3_p262k_tq4i -- --max-batch 8`):
+* **Server changes:**
+  * `moe serve` now sizes the KV RAM tier for `--max-batch` sequences of `--max-context` (`--kv-seqs` overrides).
+  * `--long-concurrency` sets TQ4 KV + TQ4 indexer keys, state ring 2 (spec k ≤ 1 via
+    `SpecLm::max_rollback`), 12288 hot blocks, max_context ≥ 300K and the promotion quota.
+  * `--adopt-prefix BASE` starts every request from a saved prefix. Requests are `/v1/completions` with token
+    ids extending the prefix; admission skips the cached part via `SpecLm::take_prefix`.
+* **Test:** 8 streaming requests 1 s apart, each 262,360 tokens (261,217-token prefix + a distinct 1,143-token
+  suffix), 128 tokens each. All 8 completed.
+* **Decode:** with all 8 decoding, the engine step takes **73–76 ms at 8 rows = 105–110 tok/s aggregate**, the
+  same as the CLI bench (67.9 ms / 117.8 tok/s).
+* **TTFT under load:**
+  * 2.7 s for the first request, then about +3.4 s per queued request. Mean 20.5 s, max 33 s for the 8th.
+  * Suffix prefills are serialized. Each 512-token chunk at 262K costs about 1.1–1.6 s, mostly expert streaming
+    of the grouped-GEMM prefill path, and decoding stalls during it.
+  * `--prefill-chunk 2048` did not help in a noisy rerun.
+* **Earlier server gap explained:** the 48 vs 114 tok/s server gap (125–135 ms forward_batch) was other agents'
+  CPU load, not the server path. The engine-side `MOE_SERVE_DEBUG` summary shows the server step matching the
+  bench (83–87 ms at 7 rows, hit rate 62 %) on a quiet machine. With about 20 rustc processes of a concurrent
+  cargo build running, the same step took 120–190 ms. Decode is bound by CPU expert misses, so it is very
+  sensitive to CPU contention.
+
+**Gaps / honest misses.**
+* **TTFT under concurrent long-context load is poor** (seconds per queued request), because each prefill chunk
+  streams experts. Not fixed this round; options are prefill-path expert reuse across chunks and requests, or
+  prefilling suffixes of several requests in one chunk.
+* `--state-ring 2` (`--long-concurrency`) limits speculation to k = 1.
+* `n` > 1 is not implemented. There is no batched speculative decoding.
+* **MoE is the bound at B ≥ 4:** CPU expert misses, with the hit rate at 64–74 % at B=8. PCIe sits idle.
+* The 262K runs share one prefix across sequences (only the last 1,143 tokens differ). Selections overlap more
+  than for independent documents.

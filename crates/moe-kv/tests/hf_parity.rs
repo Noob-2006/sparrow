@@ -496,6 +496,8 @@ fn kv_compression_accuracy() {
         ("FP8 K + 4-bit V (g32)", 808, Box::new(|k: &[f32], v: &[f32]| (rf::fp8_qdq_heads(k, 256), rf::q4_qdq(v, 32)))),
         ("4-bit K + 4-bit V (g32)", 576, Box::new(|k: &[f32], v: &[f32]| (rf::q4_qdq(k, 32), rf::q4_qdq(v, 32)))),
     ];
+    // round 3: TurboQuant / mixed formats, emulated exactly as the engine stores and attends them
+    let tq_fmts: Vec<moe_kv::KvFormat> = moe_kv::KvFormat::ALL.to_vec();
     println!("
 | K/V storage | bytes/token/layer | output rel-L2 vs HF-bf16 (worst / mean over {} rows) |
 |---|---|---|", rows.len());
@@ -515,24 +517,41 @@ fn kv_compression_accuracy() {
         println!("| {name} | {bytes} | {worst:.2e} / {:.2e} |", sum / rows.len() as f64);
         res.push(worst);
     }
+    let mut tq_res = Vec::new();
+    for f in &tq_fmts {
+        let (kb, vb) = f.bits();
+        let kv: Vec<(Vec<f32>, Vec<f32>)> = rs.posts.iter().map(|tp| (rf::kv_store_heads(&tp.k, kb), rf::kv_store_heads(&tp.v, vb))).collect();
+        let (mut worst, mut sum) = (0f64, 0f64);
+        for &p in &rows {
+            let (gb, _) = hf_split(&sb[p * w..(p + 1) * w], 2048);
+            let toks = rf::tokens_for(&gb, p);
+            let a = rf::attend_fmt(&rs.posts[p], &toks, &|t| kv[t].clone(), kb, vb);
+            let o = rf::o_proj(&rs.w, &a);
+            let e = rf::rel_l2(&o, &ob[p * 2048..(p + 1) * 2048]);
+            worst = worst.max(e);
+            sum += e;
+        }
+        println!("| --kv-dtype {} (K {kb}-bit, V {vb}-bit) | {} | {worst:.2e} / {:.2e} |", f.name(), f.bytes_per_token(), sum / rows.len() as f64);
+        tq_res.push(worst);
+    }
     // indexer key formats (selection recomputed; attention with FP8 K/V)
     let kv8: Vec<(Vec<f32>, Vec<f32>)> = rs.posts.iter().map(|tp| (rf::fp8_qdq_heads(&tp.k, 256), rf::fp8_qdq_heads(&tp.v, 256))).collect();
-    type Ik = Box<dyn Fn(&[f32]) -> Vec<f32>>;
+    type Ik = Box<dyn Fn(&[f32], &[f32]) -> f64>;
     let ifmts: Vec<(&str, usize, Ik)> = vec![
-        ("bf16", 256, Box::new(|k: &[f32]| k.to_vec())),
-        ("FP8 + f32 scale per group (engine)", 132, Box::new(rf::fp8_qdq)),
-        ("4-bit, f16 scale per 32 (q4)", 72, Box::new(|k: &[f32]| rf::q4_qdq(k, 32))),
+        ("bf16", 256, Box::new(|q: &[f32], k: &[f32]| rf::index_score(q, k))),
+        ("FP8 + f32 scale per group (engine)", 132, Box::new(|q: &[f32], k: &[f32]| rf::index_score(q, &rf::fp8_qdq(k)))),
+        ("4-bit, f16 scale per 32 (q4)", 72, Box::new(|q: &[f32], k: &[f32]| rf::index_score(q, &rf::q4_qdq(k, 32)))),
+        ("TurboQuant 4-bit + f32 gain (tq4)", 68, Box::new(|q: &[f32], k: &[f32]| rf::index_score_tq4(q, k))),
     ];
     println!("
 | indexer keys | bytes/group | selected groups equal to HF-bf16 (mean / worst row) | output rel-L2 vs HF-bf16 (worst / mean) |
 |---|---|---|---|");
     let mut ires = Vec::new();
     for (name, bytes, f) in &ifmts {
-        let comp: Vec<Vec<f32>> = rs.comp.iter().map(|c| f(c)).collect();
         let (mut ov_sum, mut ov_min, mut worst, mut esum) = (0f64, 1f64, 0f64, 0f64);
         for &p in &rows {
             let vis = (p + 1) / 4;
-            let sc: Vec<f64> = (0..vis).map(|g| rf::index_score(&rs.posts[p].iq, &comp[g])).collect();
+            let sc: Vec<f64> = (0..vis).map(|g| f(&rs.posts[p].iq, &rs.comp[g])).collect();
             let mine = rf::topk(&sc, vis, 512);
             let (gb, _) = hf_split(&sb[p * w..(p + 1) * w], 2048);
             let hs: HashSet<i32> = gb.iter().copied().collect();
@@ -549,4 +568,5 @@ fn kv_compression_accuracy() {
     }
     // (selection swaps move single rows a lot with random weights: attention is very peaked; overlap is the robust metric)
     assert!(res[0] < TOL_HF_BF16 && res[1] < TOL_ENGINE_FP8KV && ires[0] < TOL_ENGINE_FP8KV);
+    assert!(tq_res[0] < TOL_ENGINE_FP8KV, "attend_fmt(fp8) must equal the FP8 row");
 }

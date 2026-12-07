@@ -1,6 +1,6 @@
 //! Static memory accounting for the KV/sparse-attention subsystem (no allocation).
 use crate::attn::{KvOptions, PROJ_W, RING, SELW};
-use crate::tier::{BLOCK_BYTES, BT, HOT_BYTES, RAW_BYTES, WARM_BYTES};
+use crate::tier::{BT, RAW_BYTES};
 
 pub const CAP: usize = 4096;
 pub const MAX_TQ: usize = 8;
@@ -36,10 +36,16 @@ impl Budget {
     }
 }
 
-/// Workspace bytes allocated by `SparseAttention` (must mirror attn::Ws::new).
+/// Workspace bytes allocated by `SparseAttention` with FP8 K/V (must mirror attn::Ws::new).
 pub fn workspace_bytes(chunk: usize, max_groups: usize, max_blocks: usize, stage_blocks: usize) -> usize {
+    workspace_bytes_fmt(chunk, max_groups, max_blocks, stage_blocks, crate::tq::KvFormat::Fp8)
+}
+
+/// Workspace bytes allocated by `SparseAttention` for K/V format `f` (must mirror attn::Ws::new).
+pub fn workspace_bytes_fmt(chunk: usize, max_groups: usize, max_blocks: usize, stage_blocks: usize, f: crate::tq::KvFormat) -> usize {
     let ns = MAX_TQ * 16 * 16;
-    let stage = stage_blocks * HOT_BYTES + max_blocks.max(1) * 9 + stage_blocks.max(1) * 8 + 4;
+    let hot = f.hot_bytes();
+    let stage = stage_blocks * hot + max_blocks.max(1) * 9 + stage_blocks.max(1) * 8 + 4;
     chunk * PROJ_W * 2
         + 3 * chunk * 4096 * 2
         + chunk * 512 * 4
@@ -59,7 +65,8 @@ pub fn workspace_bytes(chunk: usize, max_groups: usize, max_blocks: usize, stage
         + chunk * 12
         + (chunk / 4 + 2) * 12
         + max_groups.max(1) * 9
-        + (stage_blocks * HOT_BYTES / crate::attn::GSTAGE_BYTES).max(1) * 8
+        + (stage_blocks * hot / f.group_bytes()).max(1) * 8
+        + chunk * 512 * 4
 }
 
 /// Device bytes of one layer's weights (fused qkvi [9856,2048] + o [2048,4096] + norms).
@@ -74,29 +81,47 @@ pub fn layer_weight_bytes(dense_fp8: bool) -> usize {
 
 /// Bytes per sequence and layer of indexer keys, tables, ring and selection at full capacity.
 pub fn per_seq_layer_bytes(max_context: usize, idx_fp8: bool, idx_q4: bool) -> (usize, usize) {
+    per_seq_layer_bytes_opts(&KvOptions { max_context, idx_fp8, idx_q4, ..Default::default() })
+}
+
+/// `per_seq_layer_bytes` for all indexer-key options (tq4 keys, the FP8/tq4 scan copy of idx_rerank).
+pub fn per_seq_layer_bytes_opts(o: &KvOptions) -> (usize, usize) {
+    let max_context = o.max_context;
     let groups = max_context / 4 + 1;
-    let idx = if idx_q4 { groups * (80 + 4) } else if idx_fp8 { groups * (128 + 4) } else { groups * 256 };
+    let mut idx = if o.idx_tq4 {
+        groups * (64 + 4)
+    } else if o.idx_q4 {
+        groups * (80 + 4)
+    } else if o.idx_fp8 {
+        groups * (128 + 4)
+    } else {
+        groups * 256
+    };
+    if !(o.idx_tq4 || o.idx_q4 || o.idx_fp8) && (o.idx_rerank || o.idx_shadow > 0) {
+        idx += groups * (if o.idx_copy_tq4 { 64 } else { 128 } + 4);
+    }
     let other = max_context.div_ceil(BT) * 8 + RING * 256 + (SELW + 1) * 4;
     (idx, other)
 }
 
 pub fn plan(layers: usize, n_seqs: usize, o: &KvOptions) -> Budget {
-    let (idx, other) = per_seq_layer_bytes(o.max_context, o.idx_fp8, o.idx_q4);
+    let (idx, other) = per_seq_layer_bytes_opts(o);
+    let hot = o.kv_format.hot_bytes();
     let blocks_total = o.max_context.div_ceil(BT) * layers * n_seqs;
-    let kv_payload = blocks_total * BLOCK_BYTES;
+    let kv_payload = blocks_total * (hot + RAW_BYTES);
     // warm slots hold the HOT part only; raw indexer keys live in the NVMe raw-key file
-    let ram_warm = o.warm_blocks * WARM_BYTES;
+    let ram_warm = o.warm_blocks * hot;
     Budget {
         layers,
         max_context: o.max_context,
         weights: layers * layer_weight_bytes(o.dense_fp8),
         idx_keys: idx * layers * n_seqs,
         tables_rings: other * layers * n_seqs,
-        hot: o.hot_blocks * HOT_BYTES,
-        workspace: workspace_bytes(o.chunk, o.max_context / 4 + 1, o.max_context.div_ceil(BT), o.stage_blocks),
+        hot: o.hot_blocks * hot,
+        workspace: workspace_bytes_fmt(o.chunk, o.max_context / 4 + 1, o.max_context.div_ceil(BT), o.stage_blocks, o.kv_format),
         ram_warm,
-        ram_other: o.chunk * (SELW + 1) * 4 + BLOCK_BYTES + layers * n_seqs * (SELW + 1) * 4 + 1024 * RAW_BYTES,
-        nvme_cold: (blocks_total * WARM_BYTES).saturating_sub(ram_warm),
+        ram_other: o.chunk * (SELW + 1) * 4 + hot + RAW_BYTES + layers * n_seqs * (SELW + 1) * 4 + 1024 * RAW_BYTES,
+        nvme_cold: (blocks_total * hot).saturating_sub(ram_warm),
         nvme_raw: blocks_total * RAW_BYTES,
         kv_payload,
         step_working_set_blocks: layers * SELW.min(o.max_context.div_ceil(BT)),
@@ -108,7 +133,7 @@ pub fn hot_blocks_for_budget(layers: usize, n_seqs: usize, o: &KvOptions, vram_c
     let mut q = o.clone();
     q.hot_blocks = 0;
     let fixed = plan(layers, n_seqs, &q).vram_context();
-    vram_context_budget.saturating_sub(fixed) / HOT_BYTES
+    vram_context_budget.saturating_sub(fixed) / o.kv_format.hot_bytes()
 }
 
 impl std::fmt::Display for Budget {
@@ -118,7 +143,7 @@ impl std::fmt::Display for Budget {
         writeln!(f, "  VRAM weights        {:9.1} MB", mb(self.weights))?;
         writeln!(f, "  VRAM indexer keys   {:9.1} MB", mb(self.idx_keys))?;
         writeln!(f, "  VRAM tables+rings   {:9.1} MB", mb(self.tables_rings))?;
-        writeln!(f, "  VRAM hot KV blocks  {:9.1} MB ({} blocks)", mb(self.hot), self.hot / HOT_BYTES)?;
+        writeln!(f, "  VRAM hot KV blocks  {:9.1} MB", mb(self.hot))?;
         writeln!(f, "  VRAM workspace      {:9.1} MB", mb(self.workspace))?;
         writeln!(f, "  VRAM context total  {:9.1} MB", mb(self.vram_context()))?;
         writeln!(f, "  RAM warm (pinned)   {:9.1} MB", mb(self.ram_warm))?;

@@ -14,12 +14,28 @@ fn short_vs_reference(idx_fp8: bool, ckpt_fp8: bool) {
 }
 
 fn short_vs_reference_opts(idx_fp8: bool, ckpt_fp8: bool, yarn: Option<f64>, idx_q4: bool, rerank: bool) {
-    let dir = fast_dir(if idx_q4 { "short4" } else if idx_fp8 { "short8" } else if rerank { "short16r" } else { "short16" });
+    short_vs_reference_full(idx_fp8, ckpt_fp8, yarn, idx_q4, rerank, false)
+}
+
+/// hf tolerance by K/V format (random weights): FP8 ~3.5%; TurboQuant formats are bounded loosely here (their
+/// real-model cost is measured in hf_parity / moe compare), the same-math tolerance is identical for all formats.
+fn tol_hf() -> f64 {
+    use moe_kv::KvFormat::*;
+    match kvf() {
+        Fp8 => TOL_HF,
+        K8V4 | K5V4 | Tq4 => 0.2,
+        K8V3 | K4V3 | Tq3 => 0.35,
+    }
+}
+
+fn short_vs_reference_full(idx_fp8: bool, ckpt_fp8: bool, yarn: Option<f64>, idx_q4: bool, rerank: bool, idx_tq4: bool) {
+    let dir = fast_dir(if idx_tq4 { "shortt4" } else if idx_q4 { "short4" } else if idx_fp8 { "short8" } else if rerank { "short16r" } else { "short16" });
     let _c = CleanDir(dir.clone());
     let hw = host_weights(7, &[LAYER], ckpt_fp8, true);
     let mut o = opts_small(&dir);
     o.idx_fp8 = idx_fp8;
     o.idx_q4 = idx_q4;
+    o.idx_tq4 = idx_tq4;
     o.idx_rerank = rerank;
     o.yarn_factor = yarn;
     let mut e = engine(&hw, &[LAYER], o);
@@ -54,15 +70,17 @@ fn short_vs_reference_opts(idx_fp8: bool, ckpt_fp8: bool, yarn: Option<f64>, idx
         println!("prefill row {p:5}: same-math rel_l2 {es:.3e} (max_abs {:.2e}) | vs hf-bf16 {eh:.3e}", max_abs(eo, &same));
     }
     assert!(worst_same < TOL_SAME, "dense prefill rows same-math error {worst_same}");
-    assert!(worst_hf < TOL_HF, "dense prefill rows hf error {worst_hf}");
+    assert!(worst_hf < tol_hf(), "dense prefill rows hf error {worst_hf}");
 
     // sparse rows (vis > 512): last prefill row + decode steps, compared with the engine's own selection
     let check_sparse = |e: &moe_kv::SparseAttention, r: &mut RefSeq, p: usize, eo: &[f32]| {
         let se = e.last_selection(seq, LAYER).unwrap();
         r.idx_fp8 = idx_fp8;
         r.idx_q4 = idx_q4;
+        r.idx_tq4 = idx_tq4;
         let scores = r.scores(p);
         r.idx_q4 = false;
+        r.idx_tq4 = false;
         let sr = moe_kv::reference::topk(&scores, (p + 1) / 4, 512);
         let (ov, gap) = sel_quality(&scores, &se, &sr);
         r.idx_fp8 = false;
@@ -82,7 +100,7 @@ fn short_vs_reference_opts(idx_fp8: bool, ckpt_fp8: bool, yarn: Option<f64>, idx
         assert_eq!(se.len(), 512);
         assert!(se.windows(2).all(|w| w[0] < w[1]));
         assert!(ov > 0.99 && gap < 1e-3, "selection vs same-math reference: ov {ov} gap {gap}");
-        if idx_q4 {
+        if idx_q4 || idx_tq4 {
             // 4-bit keys: approximate selection vs bf16 keys (measured; see kv_compression_accuracy)
             assert!(ov_hf > 0.85, "q4 indexer keys vs bf16: ov {ov_hf} gap {gap_hf}");
         } else if !idx_fp8 {
@@ -92,7 +110,7 @@ fn short_vs_reference_opts(idx_fp8: bool, ckpt_fp8: bool, yarn: Option<f64>, idx
             assert!(ov_hf > 0.98, "fp8 indexer keys vs bf16: ov {ov_hf} gap {gap_hf}");
         }
         assert!(es < TOL_SAME, "sparse row same-math error {es}");
-        assert!(eh_se < TOL_HF, "sparse row FP8-KV vs bf16-KV error {eh_se}");
+        assert!(eh_se < tol_hf(), "sparse row FP8-KV vs bf16-KV error {eh_se}");
     };
     check_sparse(&e, &mut r, l - 1, &out[(l - 1) * 2048..]);
     for i in 0..ndec {
@@ -139,7 +157,11 @@ fn chunk_select_matches_sequential_q4() {
 }
 
 fn chunk_select_vs_sequential(q4: bool) {
-    let dir = fast_dir(if q4 { "chunksel4" } else { "chunksel" });
+    chunk_select_vs_sequential_full(q4, false)
+}
+
+fn chunk_select_vs_sequential_full(q4: bool, tq4: bool) {
+    let dir = fast_dir(if tq4 { "chunkselt4" } else if q4 { "chunksel4" } else { "chunksel" });
     let _c = CleanDir(dir.clone());
     let hw = host_weights(5, &[LAYER], false, true);
     let s = Stream::new().unwrap();
@@ -151,6 +173,7 @@ fn chunk_select_vs_sequential(q4: bool) {
         let mut o = opts_small(&dir);
         o.chunk_select = chunk_select;
         o.idx_q4 = q4;
+        o.idx_tq4 = tq4;
         let mut e = engine(&hw, &[LAYER], o);
         let seq = e.create_seq().unwrap();
         let t0 = std::time::Instant::now();
@@ -185,6 +208,10 @@ fn chunk_select_vs_sequential(q4: bool) {
 /// Tensor-core prefill attention vs the scalar kernel: same selection, outputs equal up to fp32 summation order.
 #[test]
 fn mma_attention_matches_scalar() {
+    mma_vs_scalar()
+}
+
+fn mma_vs_scalar() {
     let dir = fast_dir("mmaattn");
     let _c = CleanDir(dir.clone());
     let hw = host_weights(9, &[LAYER], false, true);
@@ -253,4 +280,59 @@ fn chunk_size_invariance() {
 #[test]
 fn short_vs_reference_idx_rerank() {
     short_vs_reference_opts(false, false, None, false, true);
+}
+
+// ---- round 3: TurboQuant / mixed K/V formats and TurboQuant indexer keys ----
+fn with_fmt(f: moe_kv::KvFormat, body: impl FnOnce()) {
+    set_kvf(f);
+    body();
+}
+#[test]
+fn short_vs_reference_tq4() {
+    with_fmt(moe_kv::KvFormat::Tq4, || short_vs_reference(false, false));
+}
+#[test]
+fn short_vs_reference_tq3() {
+    with_fmt(moe_kv::KvFormat::Tq3, || short_vs_reference(false, false));
+}
+#[test]
+fn short_vs_reference_k8v4() {
+    with_fmt(moe_kv::KvFormat::K8V4, || short_vs_reference(false, false));
+}
+#[test]
+fn short_vs_reference_k5v4() {
+    with_fmt(moe_kv::KvFormat::K5V4, || short_vs_reference(false, true));
+}
+#[test]
+fn short_vs_reference_k4v3_idx_fp8() {
+    with_fmt(moe_kv::KvFormat::K4V3, || short_vs_reference(true, false));
+}
+#[test]
+fn short_vs_reference_k8v3() {
+    with_fmt(moe_kv::KvFormat::K8V3, || short_vs_reference(false, false));
+}
+/// TurboQuant 4-bit indexer keys: engine selection equals the reference with the same tq4 keys (bit-exact codes)
+#[test]
+fn short_vs_reference_idx_tq4() {
+    short_vs_reference_full(false, false, None, false, false, true);
+}
+#[test]
+fn short_vs_reference_idx_tq4_kv_tq4() {
+    with_fmt(moe_kv::KvFormat::Tq4, || short_vs_reference_full(false, false, None, false, false, true));
+}
+#[test]
+fn chunk_select_matches_sequential_tq4() {
+    chunk_select_vs_sequential_full(false, true);
+}
+#[test]
+fn mma_attention_matches_scalar_tq4() {
+    with_fmt(moe_kv::KvFormat::Tq4, mma_vs_scalar);
+}
+#[test]
+fn mma_attention_matches_scalar_k5v4() {
+    with_fmt(moe_kv::KvFormat::K5V4, mma_vs_scalar);
+}
+#[test]
+fn mma_attention_matches_scalar_k8v3() {
+    with_fmt(moe_kv::KvFormat::K8V3, mma_vs_scalar);
 }
