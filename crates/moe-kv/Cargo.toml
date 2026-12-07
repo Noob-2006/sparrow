@@ -1,0 +1,17 @@
+[package]
+name = "moe-kv"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "M5: tiered KV cache (VRAM/pinned RAM/NVMe), Qwen sparse attention with lightning indexer, YaRN."
+
+[dependencies]
+moe-api.workspace = true
+anyhow.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+cc.workspace = true

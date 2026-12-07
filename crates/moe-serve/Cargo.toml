@@ -1,0 +1,41 @@
+[package]
+name = "moe-serve"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "M6: MTP speculative decoding, sampler, CUDA-graph helper, scheduler, OpenAI-compatible server and CLI chat."
+
+[dependencies]
+moe-api.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+parking_lot.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+# image/video prompt building (host-only); the GPU vision tower with feature `vision-gpu`
+moe-vision = { path = "../moe-vision", default-features = false }
+
+[features]
+default = ["vision-gpu"]
+# setup::build creates the moe-vision GPU encoder (QwenVisionEncoder) for the real model
+vision-gpu = ["moe-vision/gpu"]
+
+[dev-dependencies]
+half.workspace = true
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+cc.workspace = true
+
+[[bin]]
+name = "moe-serve"
+path = "src/bin/moe_serve.rs"
+
+[[bin]]
+name = "moe-chat"
+path = "src/bin/moe_chat.rs"

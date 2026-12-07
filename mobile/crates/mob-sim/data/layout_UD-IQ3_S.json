@@ -1,0 +1,308 @@
+{
+ "quant": "UD-IQ3_S",
+ "source_file": "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf.head",
+ "n_layers": 40,
+ "n_experts": 256,
+ "top_k": 8,
+ "expert_bytes_per_layer": [
+  1253376,
+  1253376,
+  1253376,
+  1253376,
+  1253376,
+  1253376,
+  1253376,
+  1253376,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1703936,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1458176,
+  1458176
+ ],
+ "expert_types_per_layer": [
+  {
+   "ffn_gate_exps.weight": "IQ3_XXS",
+   "ffn_up_exps.weight": "IQ3_XXS",
+   "ffn_down_exps.weight": "IQ3_S"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_XXS",
+   "ffn_up_exps.weight": "IQ3_XXS",
+   "ffn_down_exps.weight": "IQ3_S"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_XXS",
+   "ffn_up_exps.weight": "IQ3_XXS",
+   "ffn_down_exps.weight": "IQ3_S"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_XXS",
+   "ffn_up_exps.weight": "IQ3_XXS",
+   "ffn_down_exps.weight": "IQ3_S"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_XXS",
+   "ffn_up_exps.weight": "IQ3_XXS",
+   "ffn_down_exps.weight": "IQ3_S"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_XXS",
+   "ffn_up_exps.weight": "IQ3_XXS",
+   "ffn_down_exps.weight": "IQ3_S"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_XXS",
+   "ffn_up_exps.weight": "IQ3_XXS",
+   "ffn_down_exps.weight": "IQ3_S"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_XXS",
+   "ffn_up_exps.weight": "IQ3_XXS",
+   "ffn_down_exps.weight": "IQ3_S"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ4_XS",
+   "ffn_up_exps.weight": "IQ4_XS",
+   "ffn_down_exps.weight": "Q4_K"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  },
+  {
+   "ffn_gate_exps.weight": "IQ3_S",
+   "ffn_up_exps.weight": "IQ3_S",
+   "ffn_down_exps.weight": "IQ4_XS"
+  }
+ ],
+ "dense_bytes_per_layer": [
+  36057856,
+  78164736,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752,
+  36057856,
+  36057856,
+  36057856,
+  37706752
+ ],
+ "dense_bytes_total_layers": 1500910080,
+ "token_embd_row_bytes": 1408,
+ "token_embd_total": 349634560,
+ "lm_head_bytes": 417177600,
+ "output_hc_bytes": 4489216,
+ "other_bytes": 0,
+ "mtp_dense_bytes": 33807360,
+ "mtp_expert_bytes": 1769472,
+ "engram_type": "IQ4_NL",
+ "engram_row_bytes": 72,
+ "engram_rows_per_token": 16,
+ "engram_rows_total": 160003584,
+ "all_experts_bytes": 15518924800,
+ "dense_per_token_bytes": 1922578304,
+ "active_expert_bytes_per_token": 484966400
+}

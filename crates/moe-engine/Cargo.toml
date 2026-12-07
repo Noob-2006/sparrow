@@ -1,0 +1,40 @@
+[package]
+name = "moe-engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Integration: assembles M1..M6 into one engine for Qwen4-35B-A3B-FP8 (pinned FP8 expert store, CLI, server)."
+
+[dependencies]
+moe-api.workspace = true
+moe-core.workspace = true
+moe-cpu.workspace = true
+moe-cache.workspace = true
+moe-engram.workspace = true
+moe-kv.workspace = true
+moe-serve.workspace = true
+moe-vision = { path = "../moe-vision" }
+anyhow.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+] }
+
+[[bin]]
+name = "moe"
+path = "src/bin/moe.rs"
+
+[[bin]]
+name = "moe-pack"
+path = "src/bin/moe-pack.rs"

@@ -1,0 +1,22 @@
+[package]
+name = "moe-cache"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "M3: VRAM expert cache (slot pool, staging ring, LFU+decay, in-use fences), PCIe scheduler, expert predictors, routing traces + offline simulator."
+
+[dependencies]
+moe-api.workspace = true
+anyhow.workspace = true
+half.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[[bin]]
+name = "moe-cache-sim"
+path = "src/bin/sim.rs"
+
+[[bin]]
+name = "moe-cache-bench"
+path = "src/bin/bench.rs"

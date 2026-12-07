@@ -1,0 +1,35 @@
+[package]
+name = "mob-android"
+edition.workspace = true
+version.workspace = true
+description = "Android / Snapdragon backends for the mobile engine: Adreno OpenCL, Hexagon QNN-HTP, UFS IO, core pinning, heterogeneous scheduler, NDK packaging."
+
+[features]
+default = ["opencl"]
+opencl = []
+# QNN/HTP backend: runtime-loads libQnnHtp.so / QnnHtp.dll from QAIRT (no link-time dependency).
+qnn = []
+
+[dependencies]
+mob-core = { path = "../mob-core" }
+mob-gguf = { path = "../mob-gguf" }
+half = "2.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "mb-cltest"
+path = "src/bin/mb_cltest.rs"
+
+[[bin]]
+name = "mb-iotest"
+path = "src/bin/mb_iotest.rs"
+
+[[bin]]
+name = "mb-qnntest"
+path = "src/bin/mb_qnntest.rs"
+
+[[bin]]
+name = "mob-a"
+path = "src/bin/mob_a.rs"

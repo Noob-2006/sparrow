@@ -1,0 +1,110 @@
+{
+ "devices": [
+  {
+   "name": "s26u_12",
+   "ram_total_gb": 12.0, "ram_usable_gb": 6.0, "runtime_gb": 0.35,
+   "mem_bw_gbps": 84.8,
+   "flash": {"peak_gbps": 3.6, "op_overhead_us": 6.85, "qd1_lat_us": 68.0},
+   "decode_unit": "npu", "prefill_unit": "npu",
+   "npu": {"bw_eff": 0.74, "layer_overhead_us": 30.0, "moe_overhead_us": 80.0, "tflops_eff": 6.0, "attn_eff": 0.7},
+   "gpu": {"bw_eff": 0.55, "layer_overhead_us": 60.0, "moe_overhead_us": 100.0, "tflops_eff": 2.5, "attn_eff": 0.7},
+   "cpu": {"bw_eff": 0.54, "layer_overhead_us": 15.0, "moe_overhead_us": 40.0, "tflops_eff": 0.8, "attn_eff": 0.8},
+   "sustained_factor": 0.80, "sustained_flash_factor": 0.90,
+   "ctx_target": 131072,
+   "sources": ["DEVICES.md S1 (RAM SKUs)", "S2 (usable 6.0 GB, 12 GB phone, BigMoMo Table 1)", "S3 (84.8 GB/s)", "S5 (UFS 4.0 AndroBench seq 3626 MB/s, rnd4K 513 MB/s)", "S6 (PCMark rnd 60 MB/s -> QD1 68 us)", "S9 (stress 51-69 %)"]
+  },
+  {
+   "name": "s26u_16",
+   "ram_total_gb": 16.0, "ram_usable_gb": 11.0, "runtime_gb": 0.35,
+   "mem_bw_gbps": 84.8,
+   "flash": {"peak_gbps": 3.6, "op_overhead_us": 6.85, "qd1_lat_us": 68.0},
+   "decode_unit": "npu", "prefill_unit": "npu",
+   "npu": {"bw_eff": 0.74, "layer_overhead_us": 30.0, "moe_overhead_us": 80.0, "tflops_eff": 6.0, "attn_eff": 0.7},
+   "gpu": {"bw_eff": 0.55, "layer_overhead_us": 60.0, "moe_overhead_us": 100.0, "tflops_eff": 2.5, "attn_eff": 0.7},
+   "cpu": {"bw_eff": 0.54, "layer_overhead_us": 15.0, "moe_overhead_us": 40.0, "tflops_eff": 0.8, "attn_eff": 0.8},
+   "sustained_factor": 0.80, "sustained_flash_factor": 0.90,
+   "ctx_target": 131072,
+   "sources": ["DEVICES.md S1", "S2 (11.52 GB on 16 GB OnePlus 15 minus ~0.5 GB One UI)", "S3", "S5", "S6", "S9"]
+  },
+  {
+   "name": "oneplus15",
+   "ram_total_gb": 16.0, "ram_usable_gb": 11.52, "runtime_gb": 0.30,
+   "mem_bw_gbps": 84.8,
+   "flash": {"peak_gbps": 3.8, "op_overhead_us": 6.5, "qd1_lat_us": 65.0},
+   "decode_unit": "npu", "prefill_unit": "npu",
+   "npu": {"bw_eff": 0.74, "layer_overhead_us": 30.0, "moe_overhead_us": 80.0, "tflops_eff": 6.0, "attn_eff": 0.7},
+   "cpu": {"bw_eff": 0.54, "layer_overhead_us": 15.0, "moe_overhead_us": 40.0, "tflops_eff": 0.8, "attn_eff": 0.8},
+   "sustained_factor": 0.80, "sustained_flash_factor": 0.90,
+   "ctx_target": 4096,
+   "sources": ["calibration device: BigMoMo / EStream papers (8 Elite Gen 5, 16 GB, UFS 4.1)"]
+  },
+  {
+   "name": "oneplus13_8elite",
+   "ram_total_gb": 24.0, "ram_usable_gb": 18.23, "runtime_gb": 0.30,
+   "mem_bw_gbps": 84.8,
+   "flash": {"peak_gbps": 3.8, "op_overhead_us": 6.5, "qd1_lat_us": 65.0},
+   "decode_unit": "cpu", "prefill_unit": "cpu",
+   "cpu": {"bw_eff": 0.54, "layer_overhead_us": 15.0, "moe_overhead_us": 40.0, "tflops_eff": 0.8, "attn_eff": 0.8},
+   "npu": {"bw_eff": 0.74, "layer_overhead_us": 30.0, "moe_overhead_us": 80.0, "tflops_eff": 4.5, "attn_eff": 0.7},
+   "sustained_factor": 0.75, "sustained_flash_factor": 0.90,
+   "ctx_target": 4096,
+   "sources": ["calibration device: Snapdragon 8 Elite, 84.8 GB/s"]
+  },
+  {
+   "name": "mba_m5_16",
+   "ram_total_gb": 16.0, "ram_usable_gb": 10.7, "runtime_gb": 0.6,
+   "mem_bw_gbps": 153.6,
+   "flash": {"peak_gbps": 6.5, "op_overhead_us": 2.77, "qd1_lat_us": 55.0},
+   "decode_unit": "gpu", "prefill_unit": "gpu",
+   "gpu": {"bw_eff": 0.80, "layer_overhead_us": 20.0, "moe_overhead_us": 60.0, "tflops_eff": 9.7, "attn_eff": 0.6},
+   "cpu": {"bw_eff": 0.75, "layer_overhead_us": 10.0, "moe_overhead_us": 30.0, "tflops_eff": 1.5, "attn_eff": 0.8},
+   "sustained_factor": 0.88, "sustained_flash_factor": 0.95,
+   "ctx_target": 262144,
+   "sources": ["DEVICES.md A1 (153 GB/s)", "A2 (Metal wired default 2/3 of 16 GiB = 10.7 GiB)", "A3 (512 GB SSD 6.47 GB/s Blackmagic; RND4K Q64 294K IOPS; Q1 55 us)", "A9 (stress -14..-19 %)"]
+  },
+  {
+   "name": "m4_10gpu",
+   "ram_total_gb": 32.0, "ram_usable_gb": 21.0, "runtime_gb": 0.6,
+   "mem_bw_gbps": 120.0,
+   "flash": {"peak_gbps": 3.5, "op_overhead_us": 3.0, "qd1_lat_us": 62.0},
+   "decode_unit": "gpu", "prefill_unit": "gpu",
+   "gpu": {"bw_eff": 0.80, "layer_overhead_us": 20.0, "moe_overhead_us": 60.0, "tflops_eff": 3.0, "attn_eff": 0.6},
+   "sustained_factor": 0.88, "sustained_flash_factor": 0.95,
+   "ctx_target": 4096,
+   "sources": ["calibration device: M4 10-core GPU, 120 GB/s"]
+  },
+  {
+   "name": "m1pro_16",
+   "ram_total_gb": 16.0, "ram_usable_gb": 11.0, "runtime_gb": 0.5,
+   "mem_bw_gbps": 200.0,
+   "flash": {"peak_gbps": 5.0, "op_overhead_us": 3.0, "qd1_lat_us": 60.0},
+   "decode_unit": "gpu", "prefill_unit": "gpu",
+   "gpu": {"bw_eff": 0.65, "layer_overhead_us": 20.0, "moe_overhead_us": 60.0, "tflops_eff": 4.0, "attn_eff": 0.6},
+   "sustained_factor": 0.95, "sustained_flash_factor": 0.95,
+   "ctx_target": 4096,
+   "sources": ["calibration device: M1 Pro 200 GB/s (Apple); SSD ~5 GB/s (assumption, low); bw_eff 0.65 (M1-gen Metal, assumption)"]
+  },
+  {
+   "name": "m4mini_16",
+   "ram_total_gb": 16.0, "ram_usable_gb": 10.7, "runtime_gb": 0.5,
+   "mem_bw_gbps": 120.0,
+   "flash": {"peak_gbps": 2.9, "op_overhead_us": 3.0, "qd1_lat_us": 62.0},
+   "decode_unit": "gpu", "prefill_unit": "gpu",
+   "gpu": {"bw_eff": 0.80, "layer_overhead_us": 20.0, "moe_overhead_us": 60.0, "tflops_eff": 3.0, "attn_eff": 0.6},
+   "sustained_factor": 0.95, "sustained_flash_factor": 0.95,
+   "ctx_target": 4096,
+   "sources": ["calibration device: M4 Mac mini 16 GB; SSD 256 GB ~2.9 GB/s (M4 Air 256 GB Blackmagic, assumption)"]
+  },
+  {
+   "name": "m3pro_18gpu",
+   "ram_total_gb": 36.0, "ram_usable_gb": 27.0, "runtime_gb": 0.5,
+   "mem_bw_gbps": 150.0,
+   "flash": {"peak_gbps": 5.0, "op_overhead_us": 3.0, "qd1_lat_us": 60.0},
+   "decode_unit": "gpu", "prefill_unit": "gpu",
+   "gpu": {"bw_eff": 0.75, "layer_overhead_us": 20.0, "moe_overhead_us": 60.0, "tflops_eff": 5.0, "attn_eff": 0.6},
+   "sustained_factor": 0.95, "sustained_flash_factor": 0.95,
+   "ctx_target": 4096,
+   "sources": ["calibration device: M3 Pro 150 GB/s; SSD ~5 GB/s (assumption, low)"]
+  }
+ ]
+}

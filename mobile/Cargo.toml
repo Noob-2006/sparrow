@@ -1,0 +1,18 @@
+[workspace]
+resolver = "3"
+# Explicit list: add your crate here only once its Cargo.toml exists (lead allows each owner to edit only its own line).
+members = [
+  "crates/mob-gguf",
+  "crates/mob-core",
+  "crates/mob-sim",
+  "crates/mob-android",
+  "crates/mob-apple",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[profile.release]
+debug = 1
+opt-level = 3

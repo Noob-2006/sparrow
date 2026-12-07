@@ -1,0 +1,33 @@
+[package]
+name = "moe-engram"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+moe-api.workspace = true
+anyhow.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_Security",
+] }
+
+[[bin]]
+name = "engram-export"
+path = "src/bin/engram_export.rs"
+
+[[bin]]
+name = "engram-bench"
+path = "src/bin/engram_bench.rs"

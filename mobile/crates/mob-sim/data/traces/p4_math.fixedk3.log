@@ -1,0 +1,106 @@
+﻿moe.exe : [moe] VRAM used 14.47 / 17.18 GB (device-wide) | process RAM: working set 40.38 GB, private 49.21 GB (pinned 
+experts 33.03 GB) | system RAM available 11.75 / 67.94 GB
+At line:1 char:475
++ ... p4_math") { & target\m1\release\moe.exe --effort off --spec 3 --fixed ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...1.75 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 135 prompt tokens
+[moe] prefill 135 tok in 3.02s (44.7 tok/s) | cache hit 0.0% (0 hits / 2678 misses), CPU-miss share 0.0% of experts (0.
+0% of items), fetched 0, PCIe 0.67 GB/s (14.9 MB/token; prefetch issued 640 useful 0), time/token: moe 0.52 ms (cpu wai
+t 0.00, predict 0.00), attn 4.30 ms; prefill MoE experts: 0 resident / 3054 pre-staged (2562 wasted) / 2678 on demand, 
+26.55 GB H2D
+# Complete Solutions to All Four Problems
+
+---
+
+## Problem 1: Find all real solutions of x⁴ − 5x² + 4 = 0
+
+### Step 1: Recognize the Biquadratic Form
+
+The equation has only **even powers** of x. This means we can substitute:
+
+> Let **u = x²**
+
+Then x^ equation becomes:
+
+$$ u² − 5x² + 4 = 0 becomes:
+
+$$ u² − 5u + 4 = 0 $$
+
+### Step 2: Factor the Quadratic
+
+We need two numbers that **multiply to 4** and **add to −5**.  those are −1 −1 −1 −1 −1 −1 −1 −4.
+
+$$ (u − 1)(u − 4) = 0 $$
+
+### Step 3: Solve for u
+
+$$ u = 1 \quad \text{or} \quad u = 4 $$
+
+### Step 4: Back-substitute back to find x
+
+**
+
+$$ u = 1: **
+
+$$ x² = 1 \implies x = \pm 1 $$
+
+**For$$ u = 4: **
+
+$$ x² = 4 \implies x = \pm 2 $$
+
+### ✅ Final Answer:
+
+$$ \boxed{x = -2, \; -1, \; 1, \; 2} $$
+
+---
+
+## Problem 2: Prove that √2 is Irrational
+
+We use **proof by contradiction**.
+
+### Step 1: Assume the Opposite
+
+Assume √2 **is rational**. Then it can be written as:
+
+$$ \sqrt{2} = \frac{p}{q} $$
+
+where **p** and **q** are integers with **no common factors** (the fraction is (i.e., in lowest terms).
+
+### Step 2: Square Both Sides
+
+$$ 2 = \frac{p²}{q²} $$
+
+$$ 2q² = p² $$
+
+### Step 3: Deduce that p² is Even
+
+From **Even equation**2 is even, then **p is even** (because the square of an odd number is odd).
+
+So we can write:
+
+$$ p = 2k \quad \text{for some integer } k $$
+
+### Step 4: Substitute Back
+
+$$ 2q² = (2k)² = 4k² $$
+
+$$ q² = 2k² $$
+
+### Step 5: Deduce that q² is Even
+
+By the same logic: logic:
+
+**q² is even** → **q is even**.
+
+### Step 6: Identify the Contradiction
+
+Both **p** and **q** are even → they share a common factor of
+[moe] decode 599 tok in 15.95s (37.56 tok/s) with MTP: 243 forwards, 2.47 tok/forward, acceptance 49.3% (per depth [197
+, 119, 41]/[242, 241, 241]) | cache hit 81.5% (162195 hits / 36747 misses), CPU-miss share 18.5% of experts (13.7% of i
+tems), fetched 0, PCIe 1.19 GB/s (31.8 MB/token; prefetch issued 6047 useful 5066), time/token: moe 8.14 ms (cpu wait 6
+.64, predict 0.14), attn 0.48 ms
+[moe] VRAM used 15.05 / 17.18 GB (device-wide) | process RAM: working set 40.44 GB, private 50.02 GB (pinned experts 33
+.03 GB) | system RAM available 11.29 / 67.94 GB

@@ -1,0 +1,11 @@
+[package]
+name = "mob-gguf"
+edition.workspace = true
+version.workspace = true
+description = "GGUF v3 reader (split files), ggml quant block formats, scalar/AVX2/NEON dequant + dot kernels."
+
+[dependencies]
+memmap2 = "0.9"
+half = "2.4"
+
+[dev-dependencies]

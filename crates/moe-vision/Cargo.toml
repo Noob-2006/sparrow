@@ -1,0 +1,32 @@
+[package]
+name = "moe-vision"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Vision tower of Qwen4-35B-A3B: HF-exact image/video preprocessing, GPU ViT + patch merger, MRoPE (get_rope_index) and placeholder layout."
+
+[features]
+default = ["gpu"]
+# GPU ViT (CUDA kernels + weight loading). Without it the crate is host-only: decoding, preprocessing,
+# rope index, placeholder helpers (what moe-serve needs for prompt building).
+gpu = []
+
+[dependencies]
+moe-api.workspace = true
+anyhow.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+base64 = "0.22"
+
+[build-dependencies]
+cc.workspace = true
+
+[[bin]]
+name = "moe-vision-bench"
+path = "src/bin/bench.rs"
+required-features = ["gpu"]

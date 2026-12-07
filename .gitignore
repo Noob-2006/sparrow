@@ -1,0 +1,13 @@
+target/
+.venv/
+fast/
+ref/golden/*.safetensors
+ref/tiny_model/
+*.obj
+.locks/
+mobile/target/
+mobile/models/
+**/target/
+*.incomplete
+*.seg[0-9]*
+*.pdb

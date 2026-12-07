@@ -1,0 +1,26 @@
+﻿moe.exe : [moe] VRAM used 14.47 / 17.18 GB (device-wide) | process RAM: working set 40.38 GB, private 49.19 GB (pinned 
+experts 33.03 GB) | system RAM available 14.60 / 67.94 GB
+At line:1 char:475
++ ... p4_math") { & target\m1\release\moe.exe --effort off --spec 3 --fixed ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...4.60 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 80 prompt tokens
+[moe] prefill 80 tok in 2.14s (37.4 tok/s) | cache hit 0.0% (0 hits / 1968 misses), CPU-miss share 0.0% of experts (0.0
+% of items), fetched 0, PCIe 0.94 GB/s (25.2 MB/token; prefetch issued 640 useful 0), time/token: moe 0.89 ms (cpu wait
+ 0.00, predict 0.00), attn 6.34 ms; prefill MoE experts: 0 resident / 2278 pre-staged (3338 wasted) / 1968 on demand, 2
+4.27 GB H2D
+# 台灣的地理、歷史、經濟與文化全貌
+
+## 地理環境與自然條件
+
+台灣位於東亞島弧的中樞，西隔台灣海峽與中國大陸約一百餘，北回歸線橫貫穿過，北部為亞熱帶，南部為熱帶，終年溫暖濕熱帶季風豐沛。全島三分之一以上面積為山地與丘陵與中央山脈南北縱貫，構成中央山脈主脊，合歡山、秀姑巒山等百岳等高山林立於三千公尺以上的高山超過二百餘座，孕育了豐富的垂直生態系分佈滿，從亞熱帶，到寒帶到熱帶雨林，層層遞遞變。西海岸則西海岸則西海岸則地勢平坦，地勢平坦，嘉南平原、宜蘭陽平原、屏東平原等，構成主要農業地，濁水溪、曾文溪、高屏溪等河川，東部短急流急流短，短，西部則流長，沉積廣闊。
+
+島面積僅約三萬六平方公里，卻蘊含的生物多樣性，極高，被譽為「寶島」，珊瑚礁珊瑚礁海岸、蝴蝶、生態，洋流交會合，使得海洋生物，海洋生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態生態
+[moe] decode 599 tok in 21.31s (28.11 tok/s) with MTP: 249 forwards, 2.41 tok/forward, acceptance 47.2% (per depth [164
+, 103, 84]/[248, 248, 247]) | cache hit 91.2% (152468 hits / 14799 misses), CPU-miss share 8.8% of experts (5.5% of ite
+ms), fetched 0, PCIe 0.59 GB/s (21.0 MB/token; prefetch issued 4007 useful 3789), time/token: moe 9.00 ms (cpu wait 7.7
+1, predict 0.16), attn 0.52 ms
+[moe] VRAM used 15.04 / 17.18 GB (device-wide) | process RAM: working set 40.44 GB, private 49.98 GB (pinned experts 33
+.03 GB) | system RAM available 11.92 / 67.94 GB

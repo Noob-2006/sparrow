@@ -1,0 +1,249 @@
+﻿moe.exe : [moe] VRAM used 14.35 / 17.18 GB (device-wide) | process RAM: working set 40.31 GB, private 49.17 GB (pinned 
+experts 33.03 GB) | system RAM available 11.02 / 67.94 GB
+At line:1 char:497
++ ... p4_math") { & target\m1\release\moe.exe --effort off --mtp off --max- ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...1.02 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 73 prompt tokens
+[moe] prefill 73 tok in 1.41s (51.9 tok/s) | cache hit 0.0% (0 hits / 4571 misses), CPU-miss share 0.0% of experts (0.0
+% of items), fetched 0, PCIe 1.43 GB/s (27.6 MB/token; prefetch issued 640 useful 0), time/token: moe 0.42 ms (cpu wait
+ 0.00, predict 0.00), attn 4.67 ms; prefill MoE: 0 resident / 4571 streamed experts (14.38 GB streamed)
+# Production-Quality LRU Cache in Rust
+
+## Complete Implementation
+
+```rust
+// src/lib.rs
+//
+// A production-quality LRU (Least Recently Used) cache with O(1) get and put.
+//
+// Design:
+//   - HashMap<K, Node> for O(1) key lookup
+//   - Doubly-linked list for O(1) eviction ordering
+//   - Sentinel head/tail nodes eliminate null/bounds checks
+//   - Generic over K (Hash + Eq) and V (Clone)
+
+use std::collections::HashMap;
+use std::fmt;
+
+// ──────────────────────────────────────────────
+// Node in the doubly-linked list
+// ──────────────────────────────────────────────
+
+/// A single entry stored in the LRU linked list.
+///
+/// Each node holds a key-value pair and pointers to its neighbours.
+/// The `prev` and `next` pointers maintain recency ordering:
+/// the node closest to `head` is the most recently used,
+/// the node closest to `tail` is the least recently used.
+struct Node<K, V> {
+    key: K,
+    value: V,
+    prev: Option<Box<Node<K, V>>>,
+    next: Option<Box<Node<K, V>>>,
+}
+
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Node<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Node")
+            .field("key", &self.key)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+// ──────────────────────────────────────────────
+// LRU Cache
+// ──────────────────────────────────────────────
+
+/// An LRU (Least Recently Used) cache with O(1) `get` and `put`.
+///
+/// # Data Structure
+///
+/// The cache combines two classic structures:
+///
+/// 1. **HashMap** — maps each key to a raw pointer into the linked list,
+///    giving O(1) lookup by key.
+/// 2. **Doubly-linked list** — maintains recency order. The most recently
+///    used entry sits at the head; the least recently used sits at the tail.
+///
+/// On every `get` or `put`, the accessed node is moved to the head in O(1).
+/// On eviction, the tail node is removed in O(1).
+///
+/// # Capacity
+///
+/// The cache must be created with a capacity ≥ 1. Attempting to create a
+/// cache with capacity 0 will panic.
+///
+/// # Examples
+///
+/// ```
+/// use lru_cache::LruCache;
+///
+/// let mut cache = LruCache::new(3);
+/// cache.put("a", 1);
+/// cache.put("b", 2);
+/// cache.put("c", 3);
+///
+/// // Access "a" so "b" becomes the least recently used.
+/// assert_eq!(cache.get(&"a"), Some(&1));
+///
+/// // Insert "d" — this evicts "b".
+/// cache.put("d", 4);
+/// assert_eq!(cache.get(&"b"), None);
+/// assert_eq!(cache.get(&"d"), Some(&4));
+/// ```
+///
+/// # Thread Safety
+///
+/// `LruCache` is **not** thread-safe by itself. Wrap it in a `Mutex` or
+/// `RwLock` for concurrent access:
+///
+/// ```
+/// use std::sync::Mutex;
+/// use lru_cache::LruCache;
+///
+/// let cache = Mutex::new(LruCache::new(128));
+/// // cache.lock().unwrap().put("key", "value");
+/// ```
+pub struct LruCache<K, V> {
+    /// Maps each key to a raw pointer to its node in the linked list.
+    ///
+    /// # Safety Invariant
+    ///
+    /// Every pointer stored here must be valid and point to a `Node` that
+    /// is currently linked in the doubly-linked list. The pointer is never
+    /// dereferenced directly for ownership purposes — it is only used to
+    /// locate the node for O(1) access.
+    map: HashMap<K, *mut Node<K, V>>,
+
+    /// Sentinel head node. `head.next` is always the most-recently-used node.
+    /// `head.next` is `None` when the cache is empty.
+    head: Option<Box<Node<K, V>>>,
+
+    /// Sentinel tail node. `tail.prev` is always the least-recently-used node.
+    /// `tail.prev` is `None` when the cache is empty.
+    tail: Option<Box<Node<K, V>>>,
+
+    /// Maximum number of entries the cache can hold.
+    capacity: usize,
+
+    /// Current number of entries in the cache.
+    len: usize,
+}
+
+// ── Manual safety-critical impls ────────────────────────────────────────────
+
+impl<K, V> Drop for LruCache<K, V> {
+    fn drop(&mut self) {
+        // Clear the map first so no dangling pointers remain in it.
+        self.map.clear();
+        // The linked list is cleaned up automatically by Box's Drop impl
+        // walking the chain. We just need to drop head and tail.
+        self.head = None;
+        self.tail = None;
+    }
+}
+
+impl<K, V> LruCache<K, V> {
+    /// Creates a new empty `LruCache` that can hold at most `capacity` entries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` is 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lru_cache::LruCache;
+    /// let cache: LruCache<i32, String> = LruCache::new(100);
+    /// assert!(cache.is_empty());
+    /// ```
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "LRU cache capacity must be > 0");
+        LruCache {
+            map: HashMap::with_capacity(capacity),
+            head: None,
+            tail: None,
+            capacity,
+            len: 0,
+        }
+    }
+
+    /// Returns the number of entries currently in the cache.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lru_cache::LruCache;
+    /// let mut cache = LruCache::new(2);
+    /// assert_eq!(cache.len(), 0);
+    /// cache.put(1, "a");
+    /// assert_eq!(cache.len(), 1);
+    /// ```
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the cache contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the maximum number of entries this cache can hold.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns a reference to the value associated with `key`, or `None`
+    /// if the key is not present.
+    ///
+    /// This operation marks the entry as **most recently used**.
+    ///
+    /// # Complexity
+    ///
+    /// O(1) average time.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lru_cache::LruCache;
+    /// let mut cache = LruCache::new(2);
+    /// cache.put(1, "hello");
+    /// assert_eq!(cache.get(&1), Some(&"hello"));
+    /// assert_eq!(cache.get(&2), None);
+    /// ```
+    pub fn get(&mut self, key: &K) -> Option<&V>
+    where
+        K: std::hash::Hash + Eq,
+    {
+        let ptr = self.map.get(key)?;
+        // SAFETY: The pointer was stored when the node was inserted and is
+        // only invalidated when the node is removed (during eviction or
+        // overwrite). Since the key is still in the map, the node is still
+        // linked in the list.
+        let node = unsafe { &mut *ptr };
+        self.move_to_front(node);
+        Some(&node.value)
+    }
+
+    /// Inserts or updates the value for `key`.
+    ///
+    /// If the key already exists, its value is updated and it becomes the
+    /// most recently used entry.
+    ///
+    /// If the cache is at capacity and the key is new, the **least recently
+    /// used** entry is evicted to make room.
+    ///
+    /// # Complexity
+    ///
+    /// O(1) average time.
+    ///
+    /// #
+[moe] decode 2000 tok in 49.97s (40.02 tok/s) | cache hit 85.8% (548881 hits / 91119 misses), CPU-miss share 14.2% of e
+xperts (14.2% of items), fetched 0, PCIe 1.63 GB/s (40.7 MB/token; prefetch issued 25889 useful 13474), time/token: moe
+ 7.59 ms (cpu wait 5.22, predict 0.25), attn 0.74 ms
+[moe] VRAM used 14.56 / 17.18 GB (device-wide) | process RAM: working set 40.39 GB, private 49.46 GB (pinned experts 33
+.03 GB) | system RAM available 10.00 / 67.94 GB

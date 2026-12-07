@@ -1,0 +1,25 @@
+[package]
+name = "moe-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "M1 model core: checkpoint access, CUDA kernels, forward pass of Qwen4-35B-A3B (qwen4_moe)."
+
+[dependencies]
+moe-api.workspace = true
+anyhow.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+
+[build-dependencies]
+cc.workspace = true
+
+[[bin]]
+name = "moe-run"
+path = "src/bin/moe-run.rs"

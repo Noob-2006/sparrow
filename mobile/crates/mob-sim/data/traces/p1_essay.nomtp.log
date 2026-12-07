@@ -1,0 +1,62 @@
+﻿moe.exe : [moe] VRAM used 14.44 / 17.18 GB (device-wide) | process RAM: working set 40.31 GB, private 49.11 GB (pinned 
+experts 33.03 GB) | system RAM available 11.95 / 67.94 GB
+At line:1 char:497
++ ... p4_math") { & target\m1\release\moe.exe --effort off --mtp off --max- ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...1.95 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 84 prompt tokens
+[moe] prefill 84 tok in 1.37s (61.4 tok/s) | cache hit 0.0% (0 hits / 4669 misses), CPU-miss share 0.0% of experts (0.0
+% of items), fetched 0, PCIe 1.47 GB/s (24.0 MB/token; prefetch issued 640 useful 0), time/token: moe 0.39 ms (cpu wait
+ 0.00, predict 0.00), attn 4.15 ms; prefill MoE: 0 resident / 4669 streamed experts (14.69 GB streamed)
+# The Silk Road: A History of the World's Most Influential Trade Network
+
+## Origins in the Han Dynasty
+
+The story of the Silk Road begins not with merchants at all, but with war. In the second century BCE, Emperor Wu of the Han dynasty found himself locked in a protracted struggle against the Xiongnu, a confederation of nomadic peoples who raided the northern frontiers of Chinese territory with relentless regularity. Seeking allies and intelligence, Emperor Wu dispatched an envoy named Zhang Qian westward in 138 BCE. Zhang Qian's mission was diplomatic rather than commercial—he sought an alliance with the Yuezhi people against the Xiongnu—but his journeys of nearly thirteen years, during which he was captured by the Xiongnu and held prisoner for a decade before escaping, opened China's eyes to the vast worlds beyond its western borders.
+
+When Zhang Qian finally returned to the Chinese capital, he brought with him reports of sophisticated civilizations in Central Asia, Ferghana, and beyond the Pamir Mountains to Bactria. He described horses of extraordinary quality—so-called "heavenly horses" from the Fergana Valley—which the Chinese desperately needed for their cavalry. More importantly, his reports revealed the existence of lucrative markets far to the west, markets hungry for Chinese goods and populated by peoples who had never before had systematic contact with the Chinese empire.
+
+Emperor Wu was captivated. He sent subsequent missions westward with increasing frequency and ambition, establishing diplomatic outposts and garrison towns along the Hexa Corridor—the narrow strip of territory between the Tibetan plateau and the Gobi Desert that provided the only viable route out of China proper. By the first century BCE, these outposts had extended as far as the Tarim Basin, where oasis city-states such as Kashgar, Khotan, and Kucha controlled the gateway to Central Asia. It was only after this infrastructure of military and diplomatic contact was established that sustained commercial exchange could flourish. The routes that would later be termed the "Silk Road" were not a single road but a shifting, branching network of overland and maritime pathways connecting Chang'an (modern Xi'an) in the east to Antioch and Rome in the west—a distance of roughly 7,000 kilometers.
+
+The name itself, "Seidenstraße" or "Silk Road," was coined only in 1877 by the German geographer Ferdinand von Richthofen, who chose it because silk was the most prestigious and profitable commodity to travel these routes in its early centuries. Yet silk was merely the most visible symbol of a far more complex system of exchange that transformed the economies, cultures, and belief systems of Eurasia.
+
+## Goods That Traveled the Routes
+
+Silk dominated the eastbound and westbound traffic for centuries, and its significance extended far beyond its material value. Chinese silk had been produced since at least the Neolithic period, and the secret of sericulture—raising silkworms to harvest their cocoons—was jealously guarded by the Chinese state for millennia. Legend holds that the Empress Leizu discovered silk around 2700 BCE, and for a very long time, the knowledge of how to produce it did not leave China. When silk finally reached Rome around the first century BCE, it created an obsession among the Roman elite that shocked moralists. Pliny the Elder complained bitterly that the empire was drained of gold and silver to satisfy Roman appetite for silk, estimating the annual drain at 100 million sesterces. Roman writers denounced silk garments as immodest and decadent, yet demand only grew.
+
+But silk was only one thread in an intricate web of commerce. From China and East Asia, caravans carried silk, lacquerware, porcelain, paper, and rhubarb (used in traditional medicine) westward. From Central Asia, Persia, and the Mediterranean world came glassware, precious metals, woolen textiles, carpets, wine, and amber. India contributed spices, cotton, precious stones, ivory, and tropical hardwoods. The Arabian Peninsula supplied frankincense, myrrh, and horses—particularly the powerful Arabian and Persian breeds that Chinese emperors coveted.
+
+Beyond these luxury goods, everyday commodities also moved along the routes. Horses were perhaps the single most strategically important trade item from China's perspective. The Han dynasty's desire for Central Asian horses was not merely about prestige; these animals were larger and stronger than native Chinese breeds, essential for mounting an effective cavalry against the Xiongnu. In return for these horses, China paid substantial sums, sometimes in silk, sometimes in other goods.
+
+Glassware from the Roman and Sassanid empires was highly prized in China, where it was often buried with the elite as a marker of status. Conversely, Chinese ceramics would eventually become one of the most sought-after goods in the Islamic world and later in Europe, shaping pottery traditions from Persia to Portugal. The exchange of goods was never simply commercial; each item carried cultural associations, technological implications, and symbolic meanings that transformed the societies that received them.
+
+## Religions and Ideas on the Move
+
+Perhaps the most profound legacy of the Silk Road lies not in the material goods it carried but in the ideas, beliefs, and spiritual traditions that traveled along its routes. The Silk Road was, above all, a conduit for the transmission of religion, and the religious landscape of Central Asia, China, and East Asia was fundamentally reshaped by this process.
+
+Buddhism provides the most dramatic example. Originating in fifth-century BCE India, Buddhism traveled northward through the Kushan Empire (which at its height controlled territory from Afghanistan to northern India) and entered China via Central Asia sometime during the first century CE—possibly as early as the Eastern Han court, and certainly established by the second century. Monks and merchants carried Buddhist scriptures, images, and practices along the routes, and the oasis cities of the Tarim Basin became crucial waypoints in this transmission. The caves of Dunhuang, carved into cliffs along the route from China to Central Asia, contain thousands of manuscripts, paintings, and sculptures that document this process, preserving Buddhist art in a style that blends Indian, Greek, Central Asian, and Chinese elements in ways that reveal the hybrid nature of Silk Road culture.
+
+The transmission of Buddhism was not a simple one-way flow. Chinese pilgrims such as Faxian (who set out in 399 CE) and Xuanzang (who traveled in the seventh century) journeyed westward to India to collect authentic Buddhist texts and train at the great monastic universities. Xuanzang's travels inspired the famous novel *Journey to the West*, but his actual contribution was scholarly—he returned to Chang'an with 657 Buddhist texts, which he translated, shaping Chinese Buddhist thought for centuries to come.
+
+Christianity also traveled the Silk Road. Nestorian Christians (followers of the Church of the East) established communities along the routes as early as the fifth century CE, and by the eighth century, Nestorian churches and monasteries existed throughout Central Asia and China. A famous stele erected in 781 CE in Chang'an documents the early presence of Christianity at the Tang capital, describing the religion as having entered China during the reign of Emperor Taizong.
+
+Islam spread along the Silk Road from the seventh century onward, following the rapid expansion of the Arab caliphates. Muslim merchants became dominant players in Silk Road trade, particularly in maritime routes through the Indian Ocean, but overland trade through Central Asia also came increasingly under Islamic influence. By the tenth century, the Turkic peoples of Central Asia had largely converted to Islam, and cities such as Samarkand, Bukhara, and Merv became great centers of Islamic learning and culture.
+
+Manichaeism, the syncretic religion founded by the prophet Mani in third-century Persia, also traveled the Silk Road, at one point reaching as far east as China, where it survived in some communities for centuries under the name "Mingjiao" (Religion of Light). Zoroastrianism, Judaism, and various shamanic traditions of the steppe peoples also moved along these routes, creating an extraordinarily diverse religious landscape in the intermediary zones between great civilizations.
+
+Alongside religion, technologies and knowledge traveled the Silk Road. Papermaking, invented in China, spread westward after the Battle of Talas in 751 CE, when Arab forces captured Chinese papermakers at that battle. Within a century, paper production was established in Samarkand, and within centuries it had reached the entire Islamic world and eventually Europe, fundamentally transforming the conditions for scholarship, administration, and eventually the printing revolution.
+
+## Technologies and Scientific Exchange
+
+The transmission of technology along the Silk Road was as transformative as the movement of goods and ideas. Gunpowder, the compass, papermaking, and printing—the so-called "four great inventions" of Chinese civilization—all traveled westward, reshaping societies across Eurasia. The stirrup, possibly originating in China or Central Asia, spread westward and transformed cavalry warfare. In the other direction, glassblowing, winemaking, and various metallurgical techniques moved eastward.
+
+Mathematical knowledge also traveled these routes. Indian mathematicians developed the concept of zero and the decimal system, which traveled through the Islamic world (where it was refined by scholars such as al-Khwarizmi, from whose name we derive the word "algorithm") and eventually reached Europe, replacing the cumbersome Roman numeral system. Chinese innovations in casting, including mold casting and the blast furnace, influenced metallurgical practices across the continent.
+
+Astronomy, medicine, and agricultural techniques also moved along the Silk Road. Cotton cultivation spread from
+[moe] decode 2000 tok in 47.17s (42.40 tok/s) | cache hit 93.3% (597324 hits / 42676 misses), CPU-miss share 6.7% of ex
+perts (6.7% of items), fetched 0, PCIe 1.22 GB/s (28.9 MB/token; prefetch issued 18348 useful 9282), time/token: moe 5.
+02 ms (cpu wait 3.16, predict 0.23), attn 0.69 ms
+[moe] VRAM used 14.47 / 17.18 GB (device-wide) | process RAM: working set 40.41 GB, private 49.39 GB (pinned experts 33
+.03 GB) | system RAM available 11.59 / 67.94 GB

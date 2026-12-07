@@ -1,0 +1,308 @@
+{
+ "quant": "UD-Q6_K",
+ "source_file": "1DQ6E9QDCQ3kgRepvNpsVBrb7Ig=.51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4.c50dae93.incomplete",
+ "n_layers": 40,
+ "n_experts": 256,
+ "top_k": 8,
+ "expert_bytes_per_layer": [
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2301952,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480,
+  2580480
+ ],
+ "expert_types_per_layer": [
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q5_K",
+   "ffn_up_exps.weight": "Q5_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  },
+  {
+   "ffn_gate_exps.weight": "Q6_K",
+   "ffn_up_exps.weight": "Q6_K",
+   "ffn_down_exps.weight": "Q6_K"
+  }
+ ],
+ "dense_bytes_per_layer": [
+  50418432,
+  92525312,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168,
+  50418432,
+  50418432,
+  50418432,
+  46087168
+ ],
+ "dense_bytes_total_layers": 2015531520,
+ "token_embd_row_bytes": 1680,
+ "token_embd_total": 417177600,
+ "lm_head_bytes": 540344320,
+ "output_hc_bytes": 4489216,
+ "other_bytes": 0,
+ "mtp_dense_bytes": 59530240,
+ "mtp_expert_bytes": 3342336,
+ "engram_type": "Q8_0",
+ "engram_row_bytes": 136,
+ "engram_rows_per_token": 16,
+ "engram_rows_total": 160003584,
+ "all_experts_bytes": 25283264512,
+ "dense_per_token_bytes": 2560366736,
+ "active_expert_bytes_per_token": 790102016
+}

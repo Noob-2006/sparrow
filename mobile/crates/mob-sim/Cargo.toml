@@ -1,0 +1,14 @@
+[package]
+name = "mob-sim"
+edition.workspace = true
+version.workspace = true
+description = "Trace-driven performance simulator for the moe-engine mobile targets (Galaxy S26 Ultra, MacBook Air M5): device profiles, flash/RAM/compute timeline, cache policies, MTP, KV, calibration and sweeps."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+
+[[bin]]
+name = "mob-sim"
+path = "src/bin/mob-sim.rs"

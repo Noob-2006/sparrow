@@ -1,0 +1,207 @@
+﻿moe.exe : [moe] VRAM used 14.60 / 17.18 GB (device-wide) | process RAM: working set 40.39 GB, private 49.38 GB (pinned 
+experts 33.03 GB) | system RAM available 9.25 / 67.94 GB
+At line:1 char:653
++ ... nomtp.log"; & target\m1\release\moe.exe --effort off --spec 3 --max-n ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...9.25 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 135 prompt tokens
+[moe] prefill 135 tok in 1.66s (81.5 tok/s) | cache hit 0.0% (0 hits / 5721 misses), CPU-miss share 0.0% of experts (0.
+0% of items), fetched 0, PCIe 1.22 GB/s (14.9 MB/token; prefetch issued 640 useful 0), time/token: moe 0.29 ms (cpu wai
+t 0.00, predict 0.00), attn 3.09 ms; prefill MoE: 0 resident / 5721 streamed experts (18.00 GB streamed)
+# Complete Solutions to All Four Problems
+
+---
+
+## Problem 1: Find all real solutions of x⁴ − 5x² + 4 = 0
+
+### Step 1: Recognize the Biquadratic Structure
+
+The equation has only even powers of x. We can substitute **u = x²**, which transforms the quartic into a quadratic:
+
+$$u^2 - 5u + 4 = 0$$
+
+### Step 2: Factor the Quadratic
+
+We need two numbers that multiply to 4 and add to −5. Those are −1 and −4:
+
+$$(u - 1)(u - 4) = 0$$
+
+### Step 3: Solve for u
+
+$$u = 1 \quad \text{or} \quad u = 4$$
+
+### Step 4: Back-Substitute u = x²
+
+**Case 1:** x² = 1 → x = ±1
+
+**Case 2:** x² = 4 → x = ±2
+
+### Step 5: Verify Each Solution
+
+| x | x⁴ − 5x² + 4 |
+|---|---|
+| 1 | 1 − 5 + 4 = 0 ✓ |
+| −1 | 1 − 5 + 4 = 0 ✓ |
+| 2 | 16 − 20 + 4 = 0 ✓ |
+| −2 | 16 − 20 + 4 = 0 ✓ |
+
+### ✅ Final Answer
+
+$$\boxed{x = -2,\; -1,\; 1,\; 2}$$
+
+---
+
+## Problem 2: Prove that √2 is Irrational
+
+We use **proof by contradiction**.
+
+### Step 1: Assume the Opposite
+
+Assume √2 **is** rational. Then it can be written as:
+
+$$\sqrt{2} = \frac{p}{q}$$
+
+where **p** and **q** are integers with **no common factors** (the fraction is in lowest terms), and q ≠ 0.
+
+### Step 2: Square Both Sides
+
+$$2 = \frac{p^2}{q^2}$$
+
+$$2q^2 = p^2$$
+
+### Step 3: Deduce that p² is Even
+
+From 2q² = p², the right side p² is **even** (it's 2 times an integer).
+
+**Key fact:** If p² is even, then p must be even.
+> *Why?* If p were odd, p = 2k+1, then p² = 4k² + 4k + 1 = 2(2k² + 2k) + 1, which is odd. Contradiction.
+
+### Step 4: Write p = 2k
+
+Since p is even, let **p = 2k** for some integer k. Substitute:
+
+$$2q^2 = (2k)^2 = 4k^2$$
+
+$$q^2 = 2k^2$$
+
+### Step 5: Deduce that q² is Even (and therefore q is Even)
+
+By the exact same logic from Step 3: q² is even → **q is even**.
+
+### Step 6: Identify the Contradiction
+
+We have shown that **both p and q are even**. But if both are even, they share a common factor of **2**. This contradicts our initial assumption that p/q is in **lowest terms** (no common factors).
+
+### Step 7: Conclude
+
+Our assumption that √2 is rational must be **false**.
+
+### ✅ Final Answer
+
+$$\boxed{\sqrt{2} \text{ is irrational.}}$$
+
+---
+
+## Problem 3: Compute ∫ x² eˣ dx
+
+We use **integration by parts** twice. The formula is:
+
+$$\int u \, dv = uv - \int v \, du$$
+
+### Step 1: First Application of Integration by Parts
+
+Choose:
+- **u = x²** → du = 2x dx
+- **dv = eˣ dx** → v = eˣ
+
+Apply the formula:
+
+$$\int x^2 e^x \, dx = x^2 e^x - \int e^x \cdot 2x \, dx = x^2 e^x - 2\int x e^x \, dx$$
+
+### Step 2: Second Application of Integration by Parts
+
+Now compute ∫ x eˣ dx. Choose:
+- **u = x** → du = dx
+- **dv = eˣ dx** → v = eˣ
+
+$$\int x e^x \, dx = x e^x - \int e^x \, dx = x e^x - e^x$$
+
+### Step 3: Substitute Back
+
+$$\int x^2 e^x \, dx = x^2 e^x - 2(x e^x - e^x)$$
+
+$$= x^2 e^x - 2x e^x + 2e^x$$
+
+### Step 4: Add the Constant of Integration
+
+### ✅ Final Answer
+
+$$\boxed{\int x^2 e^x \, dx = e^x(x^2 - 2x + 2) + C}$$
+
+**Verification** (differentiate the result):
+$$\frac{d}{dx}\left[e^x(x^2 - 2x + 2)\right] = e^x(x^2 - 2x + 2) + e^x(2x - 2) = e^x \cdot x^2 \checkmark$$
+
+---
+
+## Problem 4: Train Catch-Up Problem
+
+### Step 1: Set Up the Scenario
+
+| Train | Departure Time | Speed |
+|-------|---------------|-------|
+| Train A (first) | 3:00 PM | 80 km/h |
+| Train B (second) | 4:00 PM | 100 km/h |
+
+Both travel on the **same track** in the **same direction**.
+
+### Step 2: Calculate the Head Start
+
+Train A departs 1 hour before Train B. In that hour, Train A travels:
+
+$$\text{Head start} = 80 \text{ km/h} \times 1 \text{ h} = 80 \text{ km}$$
+
+At 4:00 PM, Train A is **80 km ahead**.
+
+### Step 3: Determine the Relative Speed
+
+Train B is faster, so it closes the gap at:
+
+$$\text{Relative speed} = 100 - 80 = 20 \text{ km/h}$$
+
+### Step 4: Calculate Catch-Up Time
+
+$$\text{Time to catch up} = \frac{\text{Gap}}{\text{Relative speed}} = \frac{80}{20} = 4 \text{ hours}$$
+
+### Step 5: Find the Meeting Time
+
+Train B departs at 4:00 PM and catches up 4 hours later:
+
+$$4\text{:}00 \text{ PM} + 4 \text{ hours} = \textbf{8:00 PM}$$
+
+### Step 6: Verify
+
+- **Train A** at 8:00 PM: traveled 5 hours × 80 km/h = **400 km**
+- **Train B** at 8:00 PM: traveled 4 hours × 100 km/h = **400 km** ✓
+
+### ✅ Final Answer
+
+$$\boxed{\text{The second train catches the first at 8:00 PM (400 km from the start).}}$$
+
+---
+
+## Summary Table
+
+| # | Problem | Method Used | Key Result |
+|---|---------|-------------|------------|
+| 1 | Solve x⁴ − 5x² + 4 = 0 | Substitution (u = x²) + factoring | x = −2, −1, 1, 2 |
+| 2 | Prove √2 is irrational | Proof by contradiction (parity argument) | √2 cannot be written as p/q in lowest terms |
+| 3 | Compute ∫ x²eˣ dx | Integration by parts (applied twice) | eˣ(x² − 2x + 2) + C |
+| 4 | Train catch-up problem | Relative speed / distance equation | Second train catches first at **8:00 PM** |<|im_end|>
+[moe] decode 1875 tok in 30.43s (61.61 tok/s) with MTP: 958 forwards, 1.96 tok/forward, acceptance 93.6% (per depth [90
+9, 9, 0]/[957, 24, 0]) | cache hit 80.9% (403461 hits / 95464 misses), CPU-miss share 19.1% of experts (16.5% of items)
+, fetched 0, PCIe 1.34 GB/s (21.8 MB/token; prefetch issued 12969 useful 8929), time/token: moe 6.19 ms (cpu wait 4.75,
+ predict 0.14), attn 0.49 ms
+[moe] VRAM used 14.63 / 17.18 GB (device-wide) | process RAM: working set 40.47 GB, private 49.70 GB (pinned experts 33
+.03 GB) | system RAM available 9.00 / 67.94 GB

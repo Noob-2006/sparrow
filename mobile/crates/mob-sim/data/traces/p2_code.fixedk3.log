@@ -1,0 +1,90 @@
+﻿moe.exe : [moe] VRAM used 14.47 / 17.18 GB (device-wide) | process RAM: working set 40.38 GB, private 49.18 GB (pinned 
+experts 33.03 GB) | system RAM available 10.53 / 67.94 GB
+At line:1 char:475
++ ... p4_math") { & target\m1\release\moe.exe --effort off --spec 3 --fixed ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...0.53 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 73 prompt tokens
+[moe] prefill 73 tok in 2.18s (33.5 tok/s) | cache hit 0.0% (0 hits / 2116 misses), CPU-miss share 0.0% of experts (0.0
+% of items), fetched 0, PCIe 0.92 GB/s (27.6 MB/token; prefetch issued 640 useful 0), time/token: moe 0.96 ms (cpu wait
+ 0.00, predict 0.00), attn 7.24 ms; prefill MoE experts: 0 resident / 2459 pre-staged (3157 wasted) / 2116 on demand, 2
+4.77 GB H2D
+# Production-quality LRU Cache in Rust
+
+## Complete Implementation
+
+```rust
+// src/lru_cache.rs
+//! # Production-quality LRU Cache
+//!
+//! A production-quality LRU (Least Recently Used) cache providing O(1)
+//! for both `get` and `put` operations.
+//!
+//! # Data Structures
+//!
+//! - **`HashMap<K, Node>`**>` — gives O(1) key → node lookup.
+//! - **Doubly-linked list**` maintains access-order.
+//!   The most-recently-used end (head)
+//!   - least-recently-used end (tail)
+//!
+//! # Complexity:
+//!
+//! - `get`: O(1) average
+   HashMap lookup + O(1) list splice.
+//! - `put`: O(1) average —
+//!   HashMap insert + O(1) list splice.
+//! - `eviction is O(1) because we always evict from the tail.
+//!
+//! # Thread Safety
+//!
+//! This cache is **not** internally synchronized. Wrap it in
+//! `std::sync::Mutex` or `parking_lot::Mutex` for concurrent use.
+//!
+//! # Example
+//!
+//! ```
+//! use lru_cache::LruCache;
+//!
+//! let mut cache = LruCache::new(2);
+//! cache.put("k, 1);
+//! cache.put("b", 2);
+//! assert_eq!(cache.get("a"), Some(&1));
+//! cache.put("c", 3); // evicts "b"
+//! assert_eq!(cache.get("b"), None);
+//! ```
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Doubly-Linked List
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Internal node in the doubly-linked list.
+///
+/// Each node stores a key-value pair and raw pointers to its neighbours,
+/// and a `used` flag that lets us distinguish a node that
+/// currently linked" the list" from "this is a tombstone".
+struct Node<K, V> {
+    key: K,
+    value: V,
+    prev: *mut Node<K, V>,
+    next: *mut Node<K, V>,
+    /// `mutate`,
+    /// `used: *mut Node<K, V>,
+    /// `true` when this node is linked into the list.
+    /// `false` when it has been removed (tombstone).
+    in_list: bool,
+}
+
+impl<K, V> Node<K, V> {
+    #[inline]
+    fn new(key: K, value: V) -> Self {
+        Self {
+            key,
+            value
+[moe] decode 599 tok in 12.38s (48.37 tok/s) with MTP: 253 forwards, 2.37 tok/forward, acceptance 46.0% (per depth [190
+, 108, 49]/[252, 252, 251]) | cache hit 79.4% (167126 hits / 43236 misses), CPU-miss share 20.6% of experts (15.7% of i
+tems), fetched 0, PCIe 1.68 GB/s (34.8 MB/token; prefetch issued 6628 useful 5694), time/token: moe 8.47 ms (cpu wait 7
+.13, predict 0.13), attn 0.46 ms
+[moe] VRAM used 15.04 / 17.18 GB (device-wide) | process RAM: working set 40.44 GB, private 49.98 GB (pinned experts 33
+.03 GB) | system RAM available 12.99 / 67.94 GB

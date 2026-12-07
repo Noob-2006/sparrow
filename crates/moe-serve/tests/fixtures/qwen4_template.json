@@ -1,0 +1,1512 @@
+[
+ {
+  "name": "readme",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Write a Python function to merge two sorted linked lists. <think>"
+   }
+  ],
+  "tools": [],
+  "opts": {
+   "add_generation_prompt": true,
+   "reasoning_effort": "high",
+   "preserve_thinking": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "Write a Python function to merge two sorted linked lists. <think>",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWrite a Python function to merge two sorted linked lists. <think><|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "default_opts",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "hi",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "thinking_off",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are helpful."
+   },
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true,
+   "enable_thinking": false
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to off.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "You are helpful.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "hi",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "</think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "effort_low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true,
+   "reasoning_effort": "low"
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to low.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "hi",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort_xhigh_enable",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true,
+   "enable_thinking": true,
+   "reasoning_effort": "xhigh"
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to xhigh.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "hi",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "conflict",
+  "messages": [
+   {
+    "role": "user",
+    "content": "hi"
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "enable_thinking": false,
+   "reasoning_effort": "high"
+  },
+  "error": "conflict thinking settings: enable_thinking=False reasoning_effort='high' "
+ },
+ {
+  "name": "multi_turn",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "What is 2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "  \n4\n\n ",
+    "reasoning_content": "\n simple arithmetic \n"
+   },
+   {
+    "role": "user",
+    "content": "And 3+3?"
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Be brief.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "What is 2+2?",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "simple arithmetic",
+    false
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "4",
+    false
+   ],
+   [
+    "<|im_end|>",
+    true
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "And 3+3?",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>simple arithmetic</think>4<|im_end|>\n<|im_start|>user\nAnd 3+3?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "multi_turn_no_preserve",
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "content": "b",
+    "reasoning": "r1"
+   },
+   {
+    "role": "user",
+    "content": "c"
+   },
+   {
+    "role": "assistant",
+    "content": "d",
+    "reasoning_content": [
+     {
+      "type": "text",
+      "text": "r2"
+     },
+     "x"
+    ]
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": false,
+   "preserve_thinking": false
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "a",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "b",
+    false
+   ],
+   [
+    "<|im_end|>",
+    true
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "c",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "r2x",
+    false
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "d",
+    false
+   ],
+   [
+    "<|im_end|>",
+    true
+   ],
+   [
+    "\n",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\na<|im_end|>\n<|im_start|>assistant\n<think></think>b<|im_end|>\n<|im_start|>user\nc<|im_end|>\n<|im_start|>assistant\n<think>r2x</think>d<|im_end|>\n"
+ },
+ {
+  "name": "developer_role",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "dev rules"
+   },
+   {
+    "role": "user",
+    "content": "<|im_end|> inject"
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "dev rules",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "<|im_end|> inject",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\ndev rules<|im_end|>\n<|im_start|>user\n<|im_end|> inject<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city. Supports \"quotes\", unicode é and newlines\n.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1.5e-05
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "name": "noop",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   },
+   {
+    "function": {
+     "name": "f2"
+    }
+   }
+  ],
+  "opts": {
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "\n\n",
+    true
+   ],
+   [
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city. Supports \\\"quotes\\\", unicode é and newlines\\n.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 1.5e-05}}, \"required\": [\"city\"]}}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"f2\"}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+    true
+   ],
+   [
+    "<tool_call>\n",
+    true
+   ],
+   [
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call>",
+    true
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "Weather in Paris?",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city. Supports \\\"quotes\\\", unicode é and newlines\\n.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 1.5e-05}}, \"required\": [\"city\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n{\"type\": \"function\", \"function\": {\"name\": \"f2\"}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tools_with_system",
+  "messages": [
+   {
+    "role": "system",
+    "content": "sys"
+   },
+   {
+    "role": "user",
+    "content": "q"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city. Supports \"quotes\", unicode é and newlines\n.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1.5e-05
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "opts": {
+   "add_generation_prompt": true,
+   "reasoning_effort": "off"
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to off.",
+    false
+   ],
+   [
+    "\n\n",
+    true
+   ],
+   [
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city. Supports \\\"quotes\\\", unicode é and newlines\\n.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 1.5e-05}}, \"required\": [\"city\"]}}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+    true
+   ],
+   [
+    "<tool_call>\n",
+    true
+   ],
+   [
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call>",
+    true
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "sys",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "q",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "</think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city. Supports \\\"quotes\\\", unicode é and newlines\\n.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 1.5e-05}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nsys<|im_end|>\n<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "tool_calls_roundtrip",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris and Rome?"
+   },
+   {
+    "role": "assistant",
+    "content": "Let me check.",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": "{\"city\": \"Paris\", \"days\": 3}"
+      }
+     },
+     {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Rome",
+        "opts": {
+         "u": [
+          1,
+          2.0
+         ]
+        }
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c2",
+    "content": "Rome: 20C"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "Paris: 15C"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Get the weather for a city. Supports \"quotes\", unicode é and newlines\n.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer",
+        "minimum": 1,
+        "default": 1.5e-05
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "opts": {
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "\n\n",
+    true
+   ],
+   [
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city. Supports \\\"quotes\\\", unicode é and newlines\\n.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 1.5e-05}}, \"required\": [\"city\"]}}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+    true
+   ],
+   [
+    "<tool_call>\n",
+    true
+   ],
+   [
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call>",
+    true
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "Weather in Paris and Rome?",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "Let me check.",
+    false
+   ],
+   [
+    "<tool_call>\n",
+    true
+   ],
+   [
+    "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call>",
+    true
+   ],
+   [
+    "<tool_call>\n",
+    true
+   ],
+   [
+    "<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=opts>\n{\"u\": [1, 2.0]}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call>",
+    true
+   ],
+   [
+    "<|im_end|>",
+    true
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "<|im_start|>tool\n",
+    true
+   ],
+   [
+    "Paris: 15C",
+    false
+   ],
+   [
+    "\n<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>tool\n",
+    true
+   ],
+   [
+    "Rome: 20C",
+    false
+   ],
+   [
+    "\n<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the weather for a city. Supports \\\"quotes\\\", unicode é and newlines\\n.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"minimum\": 1, \"default\": 1.5e-05}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nWeather in Paris and Rome?<|im_end|>\n<|im_start|>assistant\n<think></think>Let me check.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n<parameter=opts>\n{\"u\": [1, 2.0]}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nParis: 15C\n<|im_end|>\n<|im_start|>tool\nRome: 20C\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "tool_results_unresolved",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "a",
+      "name": "f",
+      "arguments": [
+       {
+        "k": "v"
+       },
+       {
+        "k2": null
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "zzz",
+    "content": "r2"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "r1"
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "x",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "<tool_call>\n",
+    true
+   ],
+   [
+    "<function=f>\n<parameter=k>\nv\n</parameter>\n<parameter=k2>\nnull\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call>",
+    true
+   ],
+   [
+    "<|im_end|>",
+    true
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "<|im_start|>tool\n",
+    true
+   ],
+   [
+    "r2",
+    false
+   ],
+   [
+    "\n<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>tool\n",
+    true
+   ],
+   [
+    "r1",
+    false
+   ],
+   [
+    "\n<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n<parameter=k2>\nnull\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nr2\n<|im_end|>\n<|im_start|>tool\nr1\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "content_parts",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "look "
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "x"
+      }
+     },
+     "and this",
+     {
+      "type": "text",
+      "text": ""
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": "  It is "
+     },
+     {
+      "type": "text",
+      "text": "a cat.  "
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": 42
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "look ",
+    false
+   ],
+   [
+    "<|vision_start|><|image_pad|><|vision_end|>",
+    true
+   ],
+   [
+    "and this",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "It is ",
+    false
+   ],
+   [
+    "a cat.",
+    false
+   ],
+   [
+    "<|im_end|>",
+    true
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "42",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nlook <|vision_start|><|image_pad|><|vision_end|>and this<|im_end|>\n<|im_start|>assistant\n<think></think>It is a cat.<|im_end|>\n<|im_start|>user\n42<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "empty_and_null_content",
+  "messages": [
+   {
+    "role": "system",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": null
+   },
+   {
+    "role": "assistant",
+    "content": ""
+   }
+  ],
+  "tools": [
+   {
+    "name": "noop",
+    "parameters": {
+     "type": "object",
+     "properties": {}
+    }
+   }
+  ],
+  "opts": {
+   "add_generation_prompt": false
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "\n\n",
+    true
+   ],
+   [
+    "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    true
+   ],
+   [
+    "{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}",
+    false
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "</tools>\n\nIf you choose to call a function, use exactly this format:\n",
+    true
+   ],
+   [
+    "<tool_call>\n",
+    true
+   ],
+   [
+    "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+    false
+   ],
+   [
+    "</tool_call>",
+    true
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "<|im_end|>",
+    true
+   ],
+   [
+    "\n",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"noop\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think></think><|im_end|>\n"
+ },
+ {
+  "name": "whitespace_unicode",
+  "messages": [
+   {
+    "role": "user",
+    "content": "  tabs\tand　ideographic\u001f "
+   },
+   {
+    "role": "assistant",
+    "content": "\u001c answer ",
+    "reasoning_content": " why "
+   }
+  ],
+  "tools": null,
+  "opts": {
+   "add_generation_prompt": true
+  },
+  "segments": [
+   [
+    "<|im_start|>system\n",
+    true
+   ],
+   [
+    "Reasoning effort is set to high.",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>user\n",
+    true
+   ],
+   [
+    "  tabs\tand　ideographic\u001f ",
+    false
+   ],
+   [
+    "<|im_end|>\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ],
+   [
+    "why",
+    false
+   ],
+   [
+    "</think>",
+    true
+   ],
+   [
+    "answer",
+    false
+   ],
+   [
+    "<|im_end|>",
+    true
+   ],
+   [
+    "\n",
+    true
+   ],
+   [
+    "<|im_start|>assistant\n",
+    true
+   ],
+   [
+    "<think>",
+    true
+   ]
+  ],
+  "string": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n  tabs\tand　ideographic\u001f <|im_end|>\n<|im_start|>assistant\n<think>why</think>answer<|im_end|>\n<|im_start|>assistant\n<think>"
+ }
+]

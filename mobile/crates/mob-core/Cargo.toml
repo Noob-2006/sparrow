@@ -1,0 +1,16 @@
+[package]
+name = "mob-core"
+edition.workspace = true
+version.workspace = true
+description = "Portable Qwen4-35B-A3B engine core: shared Backend interface, CPU backend, model graph, flash expert store, KV, MTP, CLI `mob`."
+
+[dependencies]
+mob-gguf = { path = "../mob-gguf" }
+half = "2.4"
+rayon = "1.10"
+parking_lot = "0.12"
+fancy-regex = "0.14"
+
+[[bin]]
+name = "mob"
+path = "src/bin/mob.rs"

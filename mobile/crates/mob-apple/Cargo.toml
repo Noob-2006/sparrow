@@ -1,0 +1,30 @@
+[package]
+name = "mob-apple"
+edition.workspace = true
+version.workspace = true
+description = "Apple backend for the mobile engine (agent MC): Metal (MSL kernels, also run on the CPU through a host-C++ shim), MLX and Core ML/ANE paths, macOS packaging and IO."
+
+[dependencies]
+mob-core = { path = "../mob-core" }
+mob-gguf = { path = "../mob-gguf" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = { version = "0.3", features = ["block2"] }
+block2 = "0.6"
+libc = "0.2"
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "mob-apple"
+path = "src/bin/mob_apple.rs"
+
+[[bin]]
+name = "mob-mac"
+path = "src/bin/mob_mac.rs"
+
+[dev-dependencies]
+half = "2.4"

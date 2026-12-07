@@ -1,0 +1,474 @@
+//! MTP speculative decoding over `CausalLm`.
+//!
+//! State between steps: the sequence holds n processed tokens, `pending` is the last sampled
+//! (already emitted) token that has not been forwarded yet, and `hidden` is the main model's
+//! final hidden state at position n-1 (the one whose logits produced `pending`).
+//!
+//! One speculative step with k drafts:
+//! 1. draft: d1 ~ q1 = MTP(hidden, pending); d2 ~ q2 = MTP(h1, d1); ... (chain)
+//! 2. verify: forward([pending, d1..dk], all_logits) -> target logits L0..Lk
+//! 3. for i = 1..k: greedy: accept iff d_i == argmax p_i; sampling: accept with prob
+//!    min(1, p_i(d_i)/q_i(d_i)), else emit a token from norm(max(0, p_i - q_i)) and stop.
+//!    If all k are accepted, emit a bonus token from p_{k+1}.
+//! 4. `truncate` the sequence to n + 1 + accepted; the new hidden is row `accepted` of the
+//!    verify output; the last emitted token becomes the new `pending`.
+//!
+//! p_i and q_i are produced by the same `Sampler::distribution` (penalties, temperature,
+//! top-k/p, min-p) with the token history extended by the preceding drafts, so the output is
+//! distributed exactly as non-speculative sampling (greedy: token-identical).
+use crate::sampler::{Dist, PenaltyState, Sampler, SamplingParams, verify_draft};
+use anyhow::{Result, bail};
+use moe_api::{CausalLm, ExpertId, ForwardOut, Hidden, MmInput, SeqId, TextConfig};
+use std::collections::HashMap;
+
+/// `CausalLm` plus an optional chained-MTP entry point.
+///
+/// The frozen `CausalLm::mtp_draft` returns only logits, but drafting k > 1 tokens needs the MTP
+/// block's own output hidden state as the "previous hidden" of the next MTP step (DeepSeek/
+/// Qwen-Next style recursive MTP). Implementors that can return it override `mtp_draft_chain`;
+/// the default returns `None`, in which case the decoder either stops the chain at depth 1 or
+/// re-uses the main hidden state (see `SpecConfig::reuse_hidden_for_chain`).
+/// For the real model: `impl moe_serve::SpecLm for TheirLm {}` (or wrap it in `PlainLm`).
+pub trait SpecLm: CausalLm {
+    fn mtp_draft_chain(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(Vec<f32>, Option<Hidden>)> {
+        Ok((self.mtp_draft(seq, hidden, next_token)?, None))
+    }
+}
+
+/// Adapter giving any `CausalLm` the default (non-chained) `SpecLm` behaviour.
+pub struct PlainLm<T: CausalLm>(pub T);
+
+impl<T: CausalLm> CausalLm for PlainLm<T> {
+    fn config(&self) -> &TextConfig {
+        self.0.config()
+    }
+    fn new_seq(&mut self) -> Result<SeqId> {
+        self.0.new_seq()
+    }
+    fn free_seq(&mut self, seq: SeqId) {
+        self.0.free_seq(seq)
+    }
+    fn forward(&mut self, seq: SeqId, tokens: &[u32], all_logits: bool) -> Result<ForwardOut> {
+        self.0.forward(seq, tokens, all_logits)
+    }
+    fn truncate(&mut self, seq: SeqId, len: usize) -> Result<()> {
+        self.0.truncate(seq, len)
+    }
+    fn seq_len(&self, seq: SeqId) -> usize {
+        self.0.seq_len(seq)
+    }
+    fn mtp_draft(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<Vec<f32>> {
+        self.0.mtp_draft(seq, hidden, next_token)
+    }
+    fn hint_experts(&mut self, hints: &[(ExpertId, f32)]) {
+        self.0.hint_experts(hints)
+    }
+    fn forward_mm(&mut self, seq: SeqId, input: &MmInput<'_>, all_logits: bool) -> Result<ForwardOut> {
+        self.0.forward_mm(seq, input, all_logits)
+    }
+}
+impl<T: CausalLm> SpecLm for PlainLm<T> {}
+
+/// Turns draft tokens (with their draft probabilities) into expert prefetch hints for
+/// `CausalLm::hint_experts`. The engine cannot see routing through the frozen API, so the
+/// mapping is pluggable (e.g. a token -> experts table learned from M3's routing traces).
+pub trait DraftHinter: Send {
+    /// `drafts[i]` = (token, q_i(token)); depth i+1 ahead of the pending token.
+    fn hints(&mut self, drafts: &[(u32, f32)]) -> Vec<(ExpertId, f32)>;
+}
+
+/// Static token -> [(expert, p)] table (e.g. exported from routing traces). Hint probability =
+/// draft probability x table probability, max-merged over drafts.
+#[derive(Default)]
+pub struct TokenExpertTable {
+    pub map: HashMap<u32, Vec<(ExpertId, f32)>>,
+    pub min_prob: f32,
+}
+
+impl TokenExpertTable {
+    /// JSON: {"<token id>": [[layer, expert, prob], ...], ...}
+    pub fn from_json(s: &str) -> Result<Self> {
+        let raw: HashMap<String, Vec<(usize, usize, f32)>> = serde_json::from_str(s)?;
+        let mut map = HashMap::new();
+        for (k, v) in raw {
+            map.insert(k.parse::<u32>()?, v.into_iter().map(|(l, e, p)| (ExpertId::new(l, e), p)).collect());
+        }
+        Ok(Self { map, min_prob: 0.05 })
+    }
+}
+
+impl DraftHinter for TokenExpertTable {
+    fn hints(&mut self, drafts: &[(u32, f32)]) -> Vec<(ExpertId, f32)> {
+        let mut best: HashMap<ExpertId, f32> = HashMap::new();
+        for &(t, q) in drafts {
+            if let Some(list) = self.map.get(&t) {
+                for &(id, p) in list {
+                    let v = q * p;
+                    if v >= self.min_prob {
+                        let e = best.entry(id).or_insert(0.0);
+                        *e = e.max(v);
+                    }
+                }
+            }
+        }
+        let mut v: Vec<_> = best.into_iter().collect();
+        v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap().then(a.0.cmp(&b.0)));
+        v
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SpecConfig {
+    pub enabled: bool,
+    /// 1..=3
+    pub max_k: usize,
+    pub adaptive: bool,
+    /// Without chain support from the model: false = never draft deeper than 1;
+    /// true = re-use the main hidden state for deeper drafts (cheap, low acceptance).
+    pub reuse_hidden_for_chain: bool,
+    /// Cost of one MTP call relative to one decode forward (adaptive-k cost model).
+    pub draft_cost: f32,
+    /// Extra verify cost per drafted token relative to one decode forward.
+    pub verify_token_cost: f32,
+}
+
+impl Default for SpecConfig {
+    fn default() -> Self {
+        Self { enabled: true, max_k: 3, adaptive: true, reuse_hidden_for_chain: false, draft_cost: 0.08, verify_token_cost: 0.03 }
+    }
+}
+
+/// Picks k from per-depth conditional acceptance rates (EMA) to maximise
+/// expected tokens per step / relative step cost.
+#[derive(Debug, Clone)]
+pub struct AdaptiveK {
+    pub alpha: [f32; 3],
+    pub ema: f32,
+}
+
+impl Default for AdaptiveK {
+    fn default() -> Self {
+        Self { alpha: [0.7, 0.6, 0.5], ema: 0.1 }
+    }
+}
+
+impl AdaptiveK {
+    pub fn choose(&self, cfg: &SpecConfig, max_k: usize) -> usize {
+        let max_k = max_k.min(cfg.max_k).clamp(1, 3);
+        if !cfg.adaptive {
+            return max_k;
+        }
+        let mut best = (1usize, 0f32);
+        let mut expected = 1.0f32;
+        let mut prod = 1.0f32;
+        for k in 1..=max_k {
+            prod *= self.alpha[k - 1];
+            expected += prod;
+            let cost = 1.0 + k as f32 * (cfg.draft_cost + cfg.verify_token_cost);
+            let score = expected / cost;
+            if score > best.1 + 1e-6 {
+                best = (k, score);
+            }
+        }
+        best.0
+    }
+    /// `drafted` drafts were verified, the first `accepted` of them accepted.
+    pub fn update(&mut self, drafted: usize, accepted: usize) {
+        for d in 0..drafted.min(3) {
+            let hit = if d < accepted { 1.0 } else { 0.0 };
+            self.alpha[d] = (1.0 - self.ema) * self.alpha[d] + self.ema * hit;
+            if d >= accepted {
+                break; // deeper depths were not evaluated conditionally
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SpecStats {
+    pub steps: u64,
+    pub spec_steps: u64,
+    pub drafted: u64,
+    pub accepted: u64,
+    pub drafted_at: [u64; 3],
+    pub accepted_at: [u64; 3],
+    pub forwards: u64,
+    pub mtp_calls: u64,
+    pub emitted: u64,
+}
+
+impl SpecStats {
+    pub fn acceptance_rate(&self) -> f64 {
+        if self.drafted == 0 { 0.0 } else { self.accepted as f64 / self.drafted as f64 }
+    }
+    pub fn tokens_per_forward(&self) -> f64 {
+        if self.forwards == 0 { 0.0 } else { self.emitted as f64 / self.forwards as f64 }
+    }
+    pub fn add(&mut self, o: &SpecStats) {
+        self.steps += o.steps;
+        self.spec_steps += o.spec_steps;
+        self.drafted += o.drafted;
+        self.accepted += o.accepted;
+        for i in 0..3 {
+            self.drafted_at[i] += o.drafted_at[i];
+            self.accepted_at[i] += o.accepted_at[i];
+        }
+        self.forwards += o.forwards;
+        self.mtp_calls += o.mtp_calls;
+        self.emitted += o.emitted;
+    }
+}
+
+/// One generation (one sequence) driven step by step.
+pub struct Generation {
+    pub seq: SeqId,
+    pub sampler: Sampler,
+    pub cfg: SpecConfig,
+    pub kctl: AdaptiveK,
+    pub stats: SpecStats,
+    pen: PenaltyState,
+    pending: u32,
+    hidden: Hidden,
+    vocab: usize,
+    /// number of tokens in the sequence (processed)
+    n: usize,
+    hinter: Option<Box<dyn DraftHinter>>,
+    pub max_seq_len: usize,
+    /// MRoPE delta of a multimodal prompt (`get_rope_index`): every later token at cache index i has
+    /// rotary position i + rope_delta on all three axes. 0 for text-only prompts.
+    pub rope_delta: i64,
+}
+
+fn hidden_row(h: &Hidden, row: usize) -> Hidden {
+    // bf16 rows
+    Hidden { ptr: h.ptr.offset(row * h.dim * 2), n_tokens: 1, dim: h.dim }
+}
+
+impl Generation {
+    /// Prefill `prompt` and sample the first token. Returns (generation, first token).
+    pub fn start(
+        lm: &mut dyn SpecLm,
+        prompt: &[u32],
+        params: SamplingParams,
+        cfg: SpecConfig,
+        hinter: Option<Box<dyn DraftHinter>>,
+    ) -> Result<(Self, u32)> {
+        Self::start_with(lm, prompt, params, cfg, hinter, 0, |lm, seq| lm.forward(seq, prompt, false))
+    }
+
+    /// Multimodal prefill: `input.tokens` is the expanded prompt (placeholder runs included), `input.embeds`
+    /// the vision embeddings, `input.rope_pos` the `get_rope_index` positions and `rope_delta` its delta.
+    /// Later steps keep passing explicit positions (cache index + delta) through `forward_mm`.
+    pub fn start_mm(
+        lm: &mut dyn SpecLm,
+        input: &MmInput<'_>,
+        rope_delta: i64,
+        params: SamplingParams,
+        cfg: SpecConfig,
+        hinter: Option<Box<dyn DraftHinter>>,
+    ) -> Result<(Self, u32)> {
+        Self::start_with(lm, input.tokens, params, cfg, hinter, rope_delta, |lm, seq| lm.forward_mm(seq, input, false))
+    }
+
+    fn start_with(
+        lm: &mut dyn SpecLm,
+        prompt: &[u32],
+        params: SamplingParams,
+        cfg: SpecConfig,
+        hinter: Option<Box<dyn DraftHinter>>,
+        rope_delta: i64,
+        prefill: impl FnOnce(&mut dyn SpecLm, SeqId) -> Result<ForwardOut>,
+    ) -> Result<(Self, u32)> {
+        if prompt.is_empty() {
+            bail!("empty prompt");
+        }
+        if cfg.enabled && !(1..=3).contains(&cfg.max_k) {
+            bail!("speculation max_k must be 1..=3");
+        }
+        let seq = lm.new_seq()?;
+        let res = (|| {
+            let out = prefill(&mut *lm, seq)?;
+            let vocab = out.logits.len() / out.n_out.max(1);
+            let pen = PenaltyState::new(&params, prompt);
+            let mut sampler = Sampler::new(params);
+            let last = &out.logits[(out.n_out - 1) * vocab..];
+            let t = sampler.sample(last, &pen);
+            let hidden = hidden_row(&out.last_hidden, out.n_out - 1);
+            Ok::<_, anyhow::Error>((sampler, pen, t, hidden, vocab))
+        })();
+        let (sampler, mut pen, t, hidden, vocab) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                lm.free_seq(seq);
+                return Err(e);
+            }
+        };
+        pen.push(t);
+        let max_seq_len = lm.config().max_position_embeddings;
+        let mut stats = SpecStats { forwards: 1, emitted: 1, ..Default::default() };
+        stats.steps = 0;
+        Ok((
+            Self { seq, sampler, cfg, kctl: AdaptiveK::default(), stats, pen, pending: t, hidden, vocab, n: prompt.len(), hinter, max_seq_len, rope_delta },
+            t,
+        ))
+    }
+
+    pub fn finish(self, lm: &mut dyn SpecLm) -> SpecStats {
+        lm.free_seq(self.seq);
+        self.stats
+    }
+
+    /// Generate the next 1..=k+1 tokens. `budget` caps how many tokens the caller still wants
+    /// (limits k so we do not draft past max_tokens).
+    pub fn step(&mut self, lm: &mut dyn SpecLm, budget: usize) -> Result<Vec<u32>> {
+        self.stats.steps += 1;
+        let room = self.max_seq_len.saturating_sub(self.n + 1);
+        let max_k = budget.saturating_sub(1).min(room).min(3);
+        if !self.cfg.enabled || max_k == 0 {
+            return self.plain_step(lm);
+        }
+        let k = self.kctl.choose(&self.cfg, max_k);
+        self.spec_step(lm, k)
+    }
+
+    /// Main-model forward of `tokens` at cache index `self.n` (explicit MRoPE positions after a multimodal prompt).
+    fn forward(&self, lm: &mut dyn SpecLm, tokens: &[u32], all_logits: bool) -> Result<ForwardOut> {
+        if self.rope_delta == 0 {
+            return lm.forward(self.seq, tokens, all_logits);
+        }
+        let pos: Vec<[i64; 3]> = (0..tokens.len()).map(|i| [(self.n + i) as i64 + self.rope_delta; 3]).collect();
+        lm.forward_mm(self.seq, &MmInput { tokens, embeds: vec![], rope_pos: Some(&pos) }, all_logits)
+    }
+
+    fn plain_step(&mut self, lm: &mut dyn SpecLm) -> Result<Vec<u32>> {
+        let out = self.forward(lm, &[self.pending], false)?;
+        self.stats.forwards += 1;
+        self.n += 1;
+        let t = self.sampler.sample(&out.logits[..self.vocab], &self.pen);
+        self.pen.push(t);
+        self.pending = t;
+        self.hidden = hidden_row(&out.last_hidden, 0);
+        self.stats.emitted += 1;
+        Ok(vec![t])
+    }
+
+    fn spec_step(&mut self, lm: &mut dyn SpecLm, k: usize) -> Result<Vec<u32>> {
+        let greedy = self.sampler.params.is_greedy();
+        // 1. draft chain
+        let mut drafts: Vec<u32> = Vec::with_capacity(k);
+        let mut qs: Vec<Dist> = Vec::with_capacity(k);
+        let mut h = self.hidden;
+        let mut tok = self.pending;
+        for i in 0..k {
+            let (ql, nh) = lm.mtp_draft_chain(self.seq, &h, tok)?;
+            self.stats.mtp_calls += 1;
+            if ql.len() != self.vocab {
+                bail!("mtp_draft returned {} logits, vocab is {}", ql.len(), self.vocab);
+            }
+            let q = self.sampler.distribution(&ql, &self.pen);
+            let d = if greedy { q.argmax() } else { q.sample(&mut self.sampler.rng) };
+            self.pen.push(d);
+            drafts.push(d);
+            qs.push(q);
+            tok = d;
+            match nh {
+                Some(x) => h = x,
+                None if self.cfg.reuse_hidden_for_chain => {}
+                None => {
+                    let _ = i;
+                    break;
+                }
+            }
+        }
+        for &d in drafts.iter().rev() {
+            self.pen.pop(d);
+        }
+        let k = drafts.len();
+        if let Some(hinter) = self.hinter.as_mut() {
+            let dq: Vec<(u32, f32)> = drafts.iter().zip(&qs).map(|(&d, q)| (d, q.prob(d))).collect();
+            let hints = hinter.hints(&dq);
+            if !hints.is_empty() {
+                lm.hint_experts(&hints);
+            }
+        }
+        // 2. verify
+        let mut input = Vec::with_capacity(k + 1);
+        input.push(self.pending);
+        input.extend_from_slice(&drafts);
+        let out = self.forward(lm, &input, true)?;
+        self.stats.forwards += 1;
+        if out.n_out != k + 1 || out.logits.len() != (k + 1) * self.vocab {
+            bail!("verify forward returned n_out={} (expected {})", out.n_out, k + 1);
+        }
+        let row = |i: usize| &out.logits[i * self.vocab..(i + 1) * self.vocab];
+        // 3. accept / reject
+        let mut emitted = Vec::with_capacity(k + 1);
+        let mut accepted = 0;
+        for i in 0..k {
+            let p = self.sampler.distribution(row(i), &self.pen);
+            let (t, ok) = if greedy {
+                let t = p.argmax();
+                (t, t == drafts[i])
+            } else {
+                verify_draft(&p, &qs[i], drafts[i], &mut self.sampler.rng)
+            };
+            self.pen.push(t);
+            emitted.push(t);
+            if ok {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        if accepted == k {
+            let p = self.sampler.distribution(row(k), &self.pen);
+            let t = if greedy { p.argmax() } else { p.sample(&mut self.sampler.rng) };
+            self.pen.push(t);
+            emitted.push(t);
+        }
+        // 4. rollback
+        let keep = self.n + 1 + accepted;
+        if accepted < k {
+            lm.truncate(self.seq, keep)?;
+        }
+        self.n = keep;
+        self.hidden = hidden_row(&out.last_hidden, accepted);
+        self.pending = *emitted.last().unwrap();
+        self.kctl.update(k, accepted);
+        self.stats.spec_steps += 1;
+        self.stats.drafted += k as u64;
+        self.stats.accepted += accepted as u64;
+        for d in 0..k {
+            self.stats.drafted_at[d] += 1;
+            if d < accepted {
+                self.stats.accepted_at[d] += 1;
+            }
+        }
+        self.stats.emitted += emitted.len() as u64;
+        Ok(emitted)
+    }
+}
+
+/// Convenience: generate up to `max_new` tokens (stops after any of `stop_ids`).
+pub fn generate(
+    lm: &mut dyn SpecLm,
+    prompt: &[u32],
+    params: SamplingParams,
+    cfg: SpecConfig,
+    max_new: usize,
+    stop_ids: &[u32],
+) -> Result<(Vec<u32>, SpecStats)> {
+    let (mut g, t) = Generation::start(lm, prompt, params, cfg, None)?;
+    let mut out = vec![t];
+    while out.len() < max_new && !stop_ids.contains(out.last().unwrap()) {
+        let toks = g.step(lm, max_new - out.len())?;
+        for t in toks {
+            out.push(t);
+            if stop_ids.contains(&t) || out.len() >= max_new {
+                break;
+            }
+        }
+    }
+    let st = g.finish(lm);
+    Ok((out, st))
+}

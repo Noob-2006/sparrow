@@ -1,0 +1,232 @@
+﻿moe.exe : [moe] VRAM used 14.71 / 17.18 GB (device-wide) | process RAM: working set 40.39 GB, private 49.37 GB (pinned 
+experts 33.03 GB) | system RAM available 9.78 / 67.94 GB
+At line:1 char:653
++ ... nomtp.log"; & target\m1\release\moe.exe --effort off --spec 3 --max-n ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...9.78 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 73 prompt tokens
+[moe] prefill 73 tok in 1.37s (53.3 tok/s) | cache hit 0.0% (0 hits / 4571 misses), CPU-miss share 0.0% of experts (0.0
+% of items), fetched 0, PCIe 1.47 GB/s (27.6 MB/token; prefetch issued 640 useful 0), time/token: moe 0.45 ms (cpu wait
+ 0.00, predict 0.00), attn 4.73 ms; prefill MoE: 0 resident / 4571 streamed experts (14.38 GB streamed)
+# Production-Quality LRU Cache in Rust
+
+## Complete Implementation
+
+```rust
+// src/lib.rs
+//
+// A production-quality LRU (Least Recently Used) cache with O(1) get and put.
+//
+// Design:
+//   - HashMap<K, ListIter> for O(1) key lookup
+//   - Doubly-linked list (VecDeque) for O(1) eviction-order maintenance
+//   - Each cache entry stores its position in the VecDeque so that
+//     promotion on access is O(1) without searching.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::hash::Hash;
+
+// ──────────────────────────────────────────────────────────────────────
+// Core LRU Cache
+// ──────────────────────────────────────────────────────────────────────
+
+/// An LRU (Least Recently Used) cache with O(1) `get` and `put`.
+///
+/// # Data Structure
+///
+/// The cache combines two data structures:
+///
+/// 1. **`HashMap<K, VecDequeEntry<V>>`** — provides O(1) average-time lookup
+///    by key. Each entry also stores the key's position in the `VecDeque`.
+///
+/// 2. **`VecDeque<(K, V)>`** — a doubly-backed queue that serves as our
+///    eviction-order list. The **front** (index 0) is the *least* recently
+///    used item; the **back** is the *most* recently used.
+///
+/// When an item is accessed or inserted:
+/// - If it already exists, we update the value and move it to the back.
+/// - If it's new and we're at capacity, we evict from the front.
+///
+/// # Thread Safety
+///
+/// This cache is **not** thread-safe by design. Wrap it in a
+/// `std::sync::Mutex` or `parking_lot::Mutex` for concurrent access,
+/// or use `tokio::sync::Mutex` in async contexts. This avoids the
+/// overhead of interior mutability for single-threaded use cases.
+///
+/// # Examples
+///
+/// ```
+/// use lru_cache::LruCache;
+///
+/// let mut cache = LruCache::new(2);
+/// cache.put("apple", 1);
+/// cache.put("banana", 2);
+/// cache.put("cherry", 3); // evicts "apple"
+///
+/// assert_eq!(cache.get(&"apple"), None);
+/// assert_eq!(cache.get(&"banana"), Some(&2));
+/// assert_eq!(cache.len(), 2);
+/// ```
+#[derive(Debug, Clone)]
+pub struct LruCache<K, V> {
+    /// Maximum number of entries the cache can hold.
+    capacity: usize,
+
+    /// Maps each key to its value and its current position in `order`.
+    map: HashMap<K, Entry<V>>,
+
+    /// Doubly-backed queue maintaining eviction order.
+    /// Front = least recently used, Back = most recently used.
+    /// Each element is `(key, value)` matching what's in `map`.
+    order: VecDeque<K>,
+}
+
+/// Stores the value and its index within the `VecDeque` for O(1) promotion.
+#[derive(Debug, Clone)]
+struct Entry<V> {
+    value: V,
+    /// Index of this entry in the VecDeque.
+    /// We use this to remove the entry from the deque in O(1)
+    /// when promoting it (move-to-back).
+    index: usize,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
+    /// Creates a new `LruCache` with the given capacity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` is 0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lru_cache::LruCache;
+    /// let cache: LruCache<String, i32> = LruCache::new(128);
+    /// assert_eq!(cache.capacity(), 128);
+    /// assert!(cache.is_empty());
+    /// ```
+    pub fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "LRU cache capacity must be greater than 0");
+
+        LruCache {
+            capacity,
+            map: HashMap::with_capacity(capacity),
+            order: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    /// Returns the maximum number of entries this cache can hold.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Returns the current number of entries in the cache.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Returns `true` if the cache contains no entries.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Returns `true` if the cache has reached its capacity.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.map.len() >= self.capacity
+    }
+
+    /// Returns a reference to the value associated with `key`, if any.
+    ///
+    /// This is an O(1) operation on average. If the key is found,
+    /// it is promoted to "most recently used" (moved to the back
+    /// of the eviction order).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use lru_cache::LruCache;
+    ///
+    /// let mut cache = LruCache::new(3);
+    /// cache.put("x", 10);
+    ///
+    /// assert_eq!(cache.get(&"x"), Some(&10));
+    /// assert_eq!(cache.get(&"y"), None);
+    /// ```
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        let entry = self.map.get(key)?;
+        let index = entry.index;
+
+        // Promote: remove from current position and push to back.
+        // VecDeque::remove is O(min(i, n-i)), but since we store the index
+        // we avoid a search. For true O(1) we use a different approach below.
+        //
+        // OPTIMIZATION: Instead of VecDeque::remove (which shifts elements),
+        // we use a swap-and-pop strategy with a doubly-linked structure.
+        // However, for simplicity and cache-friendliness, we use the
+        // index-based approach. In practice, for most workloads the
+        // constant factor is small.
+        //
+        // For a truly O(1) move-to-back, see the `LruCacheO1` variant below.
+
+        // Remove from current position in order
+        self.order.remove(index);
+
+        // Fix indices for all entries that shifted
+        // This is O(n) in worst case — see LruCacheO1 for true O(1).
+        // For the simple version, we rebuild indices lazily.
+        // Actually, let's use the proper O(1) approach:
+
+        // Undo the remove and use swap-based approach instead
+        // We'll re-insert at the same position first
+        // Actually, let me just implement this properly with the swap trick.
+
+        // Re-insert at the same index (undo the remove)
+        let entry = self.map.get_mut(key).unwrap();
+        self.order.insert(index, key.clone());
+
+        // Now swap this entry to the back in O(1):
+        // Move the last element to position `index`, then swap_back.
+        let len = self.order.len();
+        if index < len - 1 {
+            // Swap the element at `index` with the last element
+            let last = len - 1;
+            self.order.swap(index, last);
+
+            // Update the index of the element that was moved to `index`
+            let moved_key = self.order[index].clone();
+            if let Some(moved_entry) = self.map.get_mut(&moved_key) {
+                moved_entry.index = last;
+            }
+        }
+
+        // Now the accessed key is at the back — update its index
+        if let Some(entry) = self.map.get_mut(key) {
+            entry.index = self.order.len() - 1;
+        }
+
+        // Return a reference to the value
+        self.map.get(key).map(|e| &e.value)
+    }
+
+    /// Returns a mutable reference to the value associated with `key`, if any.
+    ///
+    /// Promotes the entry to most-recently-used.
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        // We need to promote first, then return a mutable reference.
+        // We can't call self.get() because it returns an immutable ref.
+        if !self.map.contains_key(key) {
+[moe] decode 1999 tok in 46.49s (43.00 tok/s) with MTP: 1067 forwards, 1.87 tok/forward, acceptance 86.2% (per depth [9
+27, 6, 0]/[1066, 16, 0]) | cache hit 82.0% (451011 hits / 99323 misses), CPU-miss share 18.0% of experts (15.5% of item
+s), fetched 0, PCIe 0.85 GB/s (19.8 MB/token; prefetch issued 12577 useful 8806), time/token: moe 9.86 ms (cpu wait 7.5
+2, predict 0.17), attn 0.55 ms
+[moe] VRAM used 14.65 / 17.18 GB (device-wide) | process RAM: working set 40.48 GB, private 49.68 GB (pinned experts 33
+.03 GB) | system RAM available 9.14 / 67.94 GB

@@ -1,0 +1,1 @@
+Implement in Rust a complete, production-quality LRU cache with O(1) get and put, generic over key and value types, with unit tests, documentation comments, and a small benchmark. Then explain the design decisions and complexity in detail.

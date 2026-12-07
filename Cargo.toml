@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+moe-api = { path = "crates/moe-api" }
+moe-core = { path = "crates/moe-core" }
+moe-cpu = { path = "crates/moe-cpu" }
+moe-cache = { path = "crates/moe-cache" }
+moe-engram = { path = "crates/moe-engram" }
+moe-kv = { path = "crates/moe-kv" }
+moe-serve = { path = "crates/moe-serve" }
+anyhow = "1"
+thiserror = "2"
+half = { version = "2", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memmap2 = "0.9"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+rayon = "1"
+cc = "1"
+
+[profile.release]
+debug = 1
+lto = "thin"
+codegen-units = 4
+
+[profile.dev]
+opt-level = 1

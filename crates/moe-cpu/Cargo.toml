@@ -1,0 +1,24 @@
+[package]
+name = "moe-cpu"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "M2: CPU routed-expert backend (INT8 AVX-VNNI / AVX2, FP8-direct) and HybridMoeLayer."
+
+[dependencies]
+moe-api.workspace = true
+anyhow.workspace = true
+half.workspace = true
+memmap2.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[[bin]]
+name = "moe-repack"
+path = "src/bin/moe-repack.rs"
+
+[[bin]]
+name = "moe-cpu-bench"
+path = "src/bin/moe-cpu-bench.rs"

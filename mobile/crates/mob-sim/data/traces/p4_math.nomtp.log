@@ -1,0 +1,211 @@
+﻿moe.exe : [moe] VRAM used 14.37 / 17.18 GB (device-wide) | process RAM: working set 40.31 GB, private 49.14 GB (pinned 
+experts 33.03 GB) | system RAM available 10.58 / 67.94 GB
+At line:1 char:497
++ ... p4_math") { & target\m1\release\moe.exe --effort off --mtp off --max- ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...0.58 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 135 prompt tokens
+[moe] prefill 135 tok in 1.65s (81.9 tok/s) | cache hit 0.0% (0 hits / 5721 misses), CPU-miss share 0.0% of experts (0.
+0% of items), fetched 0, PCIe 1.22 GB/s (14.9 MB/token; prefetch issued 640 useful 0), time/token: moe 0.26 ms (cpu wai
+t 0.00, predict 0.00), attn 3.11 ms; prefill MoE: 0 resident / 5721 streamed experts (18.00 GB streamed)
+# Complete Solutions to All Four Problems
+
+---
+
+## Problem 1: Find all real solutions of x⁴ − 5x² + 4 = 0
+
+### Step 1: Recognize the Biquadratic Structure
+
+The equation has only even powers of x. We can substitute **u = x²**, which transforms the quartic into a quadratic:
+
+$$u^2 - 5u + 4 = 0$$
+
+### Step 2: Factor the Quadratic
+
+We need two numbers that multiply to **4** and add to **−5**. Those are **−1** and **−4**:
+
+$$(u - 1)(u - 4) = 0$$
+
+### Step 3: Solve for u
+
+$$u = 1 \quad \text{or} \quad u = 4$$
+
+### Step 4: Back-Substitute u = x²
+
+**Case 1:** x² = 1 → x = ±1
+
+**Case 2:** x² = 4 → x = ±2
+
+### Step 5: Verify Each Solution
+
+| x | x⁴ − 5x² + 4 |
+|---|---|
+| 1 | 1 − 5 + 4 = **0** ✓ |
+| −1 | 1 − 5 + 4 = **0** ✓ |
+| 2 | 16 − 20 + 4 = **0** ✓ |
+| −2 | 16 − 20 + 4 = **0** ✓ |
+
+### ✅ Final Answer:
+
+$$\boxed{x = -2,\; -1,\; 1,\; 2}$$
+
+---
+
+## Problem 2: Prove that √2 is Irrational
+
+We use **proof by contradiction**.
+
+### Step 1: Assume the Opposite
+
+Assume √2 **is** rational. Then it can be written as:
+
+$$\sqrt{2} = \frac{p}{q}$$
+
+where **p** and **q** are integers with **no common factors** (the fraction is in lowest terms), and q ≠ 0.
+
+### Step 2: Square Both Sides
+
+$$2 = \frac{p^2}{q^2}$$
+
+$$p^2 = 2q^2$$
+
+### Step 3: Deduce that p² is Even
+
+Since p² = 2q², p² is **even** (it's 2 times an integer).
+
+**Key fact:** If p² is even, then p must be even.
+> *Why?* If p were odd, p = 2k+1, then p² = 4k² + 4k + 1 = 2(2k² + 2k) + 1, which is odd. Contradiction.
+
+### Step 4: Write p = 2k
+
+Since p is even, let **p = 2k** for some integer k. Substitute back:
+
+$$(2k)^2 = 2q^2$$
+$$4k^2 = 2q^2$$
+$$q^2 = 2k^2$$
+
+### Step 5: Deduce that q² is Even (and therefore q is Even)
+
+By the exact same logic from Step 3: q² is even → **q is even**.
+
+### Step 6: Identify the Contradiction
+
+We have shown that **both p and q are even**. But if both are even, they share a common factor of **2**. This contradicts our initial assumption that p/q is in **lowest terms** (no common factors).
+
+### Step 7: Conclude
+
+Our assumption that √2 is rational must be **false**.
+
+### ✅ Final Answer:
+
+$$\boxed{\sqrt{2} \text{ is irrational.}}$$
+
+---
+
+## Problem 3: Compute ∫ x² eˣ dx
+
+We use **integration by parts** twice. The formula is:
+
+$$\int u \, dv = uv - \int v \, du$$
+
+### First Application
+
+Let:
+- **u = x²** → du = 2x dx
+- **dv = eˣ dx** → v = eˣ
+
+$$\int x^2 e^x \, dx = x^2 e^x - \int e^x \cdot 2x \, dx$$
+
+$$= x^2 e^x - 2\int x e^x \, dx$$
+
+### Second Application (on ∫ x eˣ dx)
+
+Let:
+- **u = x** → du = dx
+- **dv = eˣ dx** → v = eˣ
+
+$$\int x e^x \, dx = x e^x - \int e^x \, dx = x e^x - e^x$$
+
+### Combine Results
+
+$$\int x^2 e^x \, dx = x^2 e^x - 2(x e^x - e^x) + C$$
+
+$$= x^2 e^x - 2x e^x + 2e^x + C$$
+
+### Factor (optional):
+
+$$= e^x(x^2 - 2x + 2) + C$$
+
+### Verification (differentiate the result):
+
+$$\frac{d}{dx}\left[e^x(x^2 - 2x + 2)\right] = e^x(x^2 - 2x + 2) + e^x(2x - 2) = e^x \cdot x^2 \checkmark$$
+
+### ✅ Final Answer:
+
+$$\boxed{\int x^2 e^x \, dx = e^x(x^2 - 2x + 2) + C}$$
+
+---
+
+## Problem 4: Train Catch-Up Problem
+
+### Step 1: Set Up the Scenario
+
+| Train | Departure | Speed |
+|-------|-----------|-------|
+| Train A (first) | 3:00 PM | 80 km/h |
+| Train B (second) | 4:00 PM | 100 km/h |
+
+### Step 2: Calculate the Head Start
+
+Train A travels alone from 3:00 PM to 4:00 PM (1 hour):
+
+$$\text{Head start} = 80 \times 1 = 80 \text{ km}$$
+
+### Step 3: Set Up the Catch-Up Equation
+
+Let **t** = time in hours **after 4:00 PM** when Train B catches Train A.
+
+- Distance of Train A from start at time t: **80 + 80t** (head start + additional travel)
+- Distance of Train B from start at time t: **100t**
+
+Set them equal:
+
+$$100t = 80 + 80t$$
+
+### Step 4: Solve for t
+
+$$100t - 80t = 80$$
+$$20t = 80$$
+$$t = 4 \text{ hours}$$
+
+### Step 5: Determine the Time and Distance
+
+- **Time:** 4:00 PM + 4 hours = **8:00 PM**
+- **Distance from start:** 100 × 4 = **400 km**
+
+### Step 6: Verify
+
+- Train A: 80 km/h × 5 hours (3PM to 8PM) = 400 km ✓
+- Train B: 100 km/h × 4 hours (4PM to 8PM) = 400 km ✓
+
+### ✅ Final Answer:
+
+$$\boxed{\text{Train B catches Train A at 8:00 PM, 400 km from the start.}}$$
+
+---
+
+## Summary Table
+
+| # | Problem | Method Used | Key Result |
+|---|---------|-------------|------------|
+| 1 | x⁴ − 5x² + 4 = 0 | Substitution (u = x²) + factoring | x = −2, −1, 1, 2 |
+| 2 | √2 is irrational | Proof by contradiction | Assumption of rationality leads to contradiction (both p and q even) |
+| 3 | ∫ x²eˣ dx | Integration by parts (applied twice) | eˣ(x² − 2x + 2) + C |
+| 4 | Train catch-up | Relative speed / linear equations | Train B catches Train A at **8:00 PM** at **400 km** |
+[moe] decode 1885 tok in 43.31s (43.52 tok/s) | cache hit 86.3% (520831 hits / 82369 misses), CPU-miss share 13.7% of e
+xperts (13.7% of items), fetched 0, PCIe 1.81 GB/s (41.5 MB/token; prefetch issued 24852 useful 12557), time/token: moe
+ 6.95 ms (cpu wait 4.81, predict 0.23), attn 0.71 ms
+[moe] VRAM used 14.45 / 17.18 GB (device-wide) | process RAM: working set 40.38 GB, private 49.44 GB (pinned experts 33
+.03 GB) | system RAM available 10.01 / 67.94 GB

@@ -1,0 +1,24 @@
+﻿moe.exe : [moe] VRAM used 14.48 / 17.18 GB (device-wide) | process RAM: working set 40.38 GB, private 49.18 GB (pinned 
+experts 33.03 GB) | system RAM available 10.22 / 67.94 GB
+At line:1 char:475
++ ... p4_math") { & target\m1\release\moe.exe --effort off --spec 3 --fixed ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: ([moe] VRAM used...0.22 / 67.94 GB:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+[moe] run 1/1: 84 prompt tokens
+[moe] prefill 84 tok in 2.20s (38.2 tok/s) | cache hit 0.0% (0 hits / 2205 misses), CPU-miss share 0.0% of experts (0.0
+% of items), fetched 0, PCIe 0.92 GB/s (24.0 MB/token; prefetch issued 640 useful 0), time/token: moe 0.91 ms (cpu wait
+ 0.00, predict 0.00), attn 6.19 ms; prefill MoE experts: 0 resident / 2450 pre-staged (3166 wasted) / 2205 on demand, 2
+5.06 GB H2D
+# The Silk Road: A History of the World's Most Influential Trade Network
+
+## Origins in the Han Dynasty
+
+The Silk Road did not begin as a single road at its story begin as a bold act of diplomacy. In 138 BCE, Emperor Wu of the Han dynasty dispatched Zhang Qian, a minor court official on a mission to forge an envoy to the Yuezhi people against the Xiongnu nomads who threatened Han threatened Han China's western frontier. Zhang Qian's journey was military objective military mission military mission military mission military mission was a military a military failure military a military failure, military failure, his failure, his journey his expedition his expedition ultimately yielded something far more valuable than an alliance: knowledge of the vast lands to the west. west, knowledge, of the Parthian Empire, the Kingdom of Ferghana, and the civilizations of Central Asia. Zhang Qian returned to the Han court after captivity among the Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi, Yuezhi,
+[moe] decode 599 tok in 15.37s (38.96 tok/s) with MTP: 208 forwards, 2.88 tok/forward, acceptance 63.4% (per depth [160
+, 123, 109]/[206, 206, 206]) | cache hit 84.5% (144504 hits / 26453 misses), CPU-miss share 15.5% of experts (11.5% of 
+items), fetched 0, PCIe 0.99 GB/s (25.4 MB/token; prefetch issued 4841 useful 4294), time/token: moe 8.31 ms (cpu wait 
+7.25, predict 0.11), attn 0.40 ms
+[moe] VRAM used 15.05 / 17.18 GB (device-wide) | process RAM: working set 40.43 GB, private 49.97 GB (pinned experts 33
+.03 GB) | system RAM available 11.02 / 67.94 GB

@@ -1,0 +1,1 @@
+Solve step by step and explain every step: (1) Find all real solutions of x^4 - 5x^2 + 4 = 0. (2) Prove that the square root of 2 is irrational. (3) Compute the integral of x^2 e^x dx. (4) A train leaves at 3pm at 80 km/h and another at 4pm at 100 km/h on the same track; when does the second catch the first? Then write a summary table.
