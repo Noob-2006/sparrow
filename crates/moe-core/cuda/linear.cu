@@ -349,12 +349,14 @@ MC_EXPORT int moe_core_quant_q4_from_fp8(LinW w, uint8_t* q, __half* s, cudaStre
 }
 
 // y[r] = Wq4[r] . x for r < rows (one bf16 row x). Warp per row, 16 bytes (32 weights) per lane step.
+// ids != nullptr: y[i] = Wq4[ids[i]] . x for i < rows (gathered rows)
 __global__ void __launch_bounds__(256) gemv_q4_kernel(const uint8_t* __restrict__ q, const __half* __restrict__ sc,
                                                       int rows, int cols, const bf16* __restrict__ x,
-                                                      float* __restrict__ y) {
-    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+                                                      float* __restrict__ y, const int* __restrict__ ids) {
+    const int oi = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
-    if (row >= rows) return;
+    if (oi >= rows) return;
+    const int row = ids ? __ldg(ids + oi) : oi;
     const uint4* wrow = reinterpret_cast<const uint4*>(q + (size_t)row * (cols >> 1));
     const __half* srow = sc + (size_t)row * (cols >> 6);
     const int nch = cols >> 5;
@@ -378,12 +380,19 @@ __global__ void __launch_bounds__(256) gemv_q4_kernel(const uint8_t* __restrict_
         acc = fmaf(p, s, acc);
     }
     const float v = warp_sum(acc);
-    if (lane == 0) y[row] = v;
+    if (lane == 0) y[oi] = v;
 }
 MC_EXPORT int moe_core_gemv_q4(const uint8_t* q, const __half* s, int rows, int cols, const bf16* x, float* y,
                                cudaStream_t st) {
     if (rows <= 0) return 0;
     if (cols & 63) return -1;
-    gemv_q4_kernel<<<cdiv(rows, 8), 256, 0, st>>>(q, s, rows, cols, x, y);
+    gemv_q4_kernel<<<cdiv(rows, 8), 256, 0, st>>>(q, s, rows, cols, x, y, nullptr);
+    return 0;
+}
+MC_EXPORT int moe_core_gemv_q4_rows(const uint8_t* q, const __half* s, const int* ids, int n, int cols, const bf16* x,
+                                    float* y, cudaStream_t st) {
+    if (n <= 0) return 0;
+    if (cols & 63) return -1;
+    gemv_q4_kernel<<<cdiv(n, 8), 256, 0, st>>>(q, s, n, cols, x, y, ids);
     return 0;
 }

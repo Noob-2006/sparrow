@@ -10,7 +10,7 @@ $common = @('--max-context', '262144', '--effort', 'off', '--prompt-file', 'benc
 foreach ($c in $Cfgs) {
     $x = $c -split ' ' | ? { $_ }
     "=== run: $c $(Get-Date -Format T)" | Out-File -Append -Encoding utf8 $Out
-    & .\target\c\release\moe.exe @common @x 2>&1 | % { "$_" } | ? { $_ -match '\[moe\] (decode|VRAM used|GPU expert cache)|rror|panic' } | Out-File -Append -Encoding utf8 $Out
+    & .\target\c\release\moe.exe @common @x 2>&1 | % { "$_" } | ? { $_ -match '\[moe\] (decode|VRAM used|GPU expert cache)|rror|panic|lm-fast' } | Out-File -Append -Encoding utf8 $Out
 }
 Remove-Item $lock -ErrorAction SilentlyContinue
 "=== done $(Get-Date -Format T)" | Out-File -Append -Encoding utf8 $Out

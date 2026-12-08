@@ -293,8 +293,9 @@ fn int8_activation_quant_breakdown() {
     let want = reference_moe(s.as_ref(), 0, t, &x, &work);
     let fp8 = CpuBackend::new(CpuWeights::Fp8(s.clone()), &CpuBackendConfig::default()).unwrap();
     let e_fp8 = rel_err(&fp8.run_blocking(0, t, &x, &work).unwrap(), &want);
-    println!("fp8-direct (f32 activations): {e_fp8:.5}");
-    assert!(e_fp8 < 1e-4);
+    println!("fp8-direct (f32 activations, GPU bf16 rounding points): {e_fp8:.5}");
+    // round 4: h and the expert output are rounded to bf16 like the GPU kernels (vs this f32 reference)
+    assert!(e_fp8 < 6e-3);
     for (xr, hr) in [(false, false), (false, true), (true, false), (true, true)] {
         let be = CpuBackend::new(CpuWeights::Int8(int8()), &CpuBackendConfig { x_residual: xr, h_residual: hr, ..Default::default() }).unwrap();
         let e = rel_err(&be.run_blocking(0, t, &x, &work).unwrap(), &want);

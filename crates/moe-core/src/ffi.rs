@@ -86,6 +86,7 @@ pub struct DdMail {
     pub ids: [i32; DD_MAXITEMS],
     pub w: [f32; DD_MAXITEMS],
     pub miss: [u8; DD_MAXITEMS],
+    pub slot: [i32; DD_MAXITEMS],
 }
 
 /// Mirrors `struct G8Set` in gemm8.cu (one expert / weight pair).
@@ -176,7 +177,10 @@ unsafe extern "C" {
     pub fn moe_core_linear(w: LinW, x: *const Bf, ldx: i32, y: *mut f32, ldy: i32, t: i32, acc: i32, s: cudaStream_t);
     pub fn moe_core_gemv_rows_fp8(w: LinW, ids: *const i32, n: i32, x: *const Bf, y: *mut f32, s: cudaStream_t) -> i32;
     pub fn moe_core_quant_q4_from_fp8(w: LinW, q: *mut u8, sc: *mut u16, s: cudaStream_t) -> i32;
+    pub fn moe_core_dd_check(mail: *const u8, layer: i32, e: i32, pool: *const u8, slot_bytes: i64, ck: *const u32, err4: *mut u32, s: cudaStream_t);
+    pub fn moe_core_dd_ck_host(rec: *const u8, nbytes: i64) -> u32;
     pub fn moe_core_gemv_q4(q: *const u8, sc: *const u16, rows: i32, cols: i32, x: *const Bf, y: *mut f32, s: cudaStream_t) -> i32;
+    pub fn moe_core_gemv_q4_rows(q: *const u8, sc: *const u16, ids: *const i32, n: i32, cols: i32, x: *const Bf, y: *mut f32, s: cudaStream_t) -> i32;
     pub fn moe_core_linear_mode(
         w: LinW,
         x: *const Bf,

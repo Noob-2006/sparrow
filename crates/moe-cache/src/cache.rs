@@ -111,6 +111,13 @@ struct Job {
     target: Pos,
 }
 
+/// Debug (round 4): MOE_DRAIN_EXTRA=N delays the reuse of an evicted slot by N more device dispatches (and
+/// disables the epoch shortcut), to test eviction races.
+fn drain_extra() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("MOE_DRAIN_EXTRA").ok().and_then(|x| x.parse().ok()).unwrap_or(0))
+}
+
 /// Device-visible residency table (round 2e): `tab[layer * E + e]` = slot index of a resident expert whose
 /// copy has completed, or -1. Lives in pinned host memory (read by the GPU through UVA). Evictions invalidate
 /// the entry first; the slot is reused only once no device dispatch can still use the old contents:
@@ -287,7 +294,7 @@ impl Inner {
         let mut freed = Vec::new();
         while k < dt.draining.len() {
             let (_, np, ne, _) = dt.draining[k];
-            if prog_ok(np) || ne <= done {
+            if prog_ok(np) || (ne <= done && drain_extra() == 0) {
                 let (i, _, _, key) = dt.draining.swap_remove(k);
                 freed.push((i, key));
             } else {
@@ -395,7 +402,7 @@ impl Inner {
             dt.set(old, -1);
         }
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-        let np = dt.progress().wrapping_add(2);
+        let np = dt.progress().wrapping_add(2 + drain_extra());
         dt.unpublished.retain(|(s, _)| *s != i);
         dt.draining.push((i, np, ec, vkey));
     }
@@ -540,6 +547,9 @@ impl GpuExpertCache {
 
     pub fn layout(&self) -> ExpertSlotLayout {
         self.layout
+    }
+    pub fn store(&self) -> Arc<dyn ExpertStore> {
+        self.store.clone()
     }
     pub fn pool_ptr(&self) -> DevPtr {
         self.pool.ptr()

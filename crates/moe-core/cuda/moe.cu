@@ -1,8 +1,9 @@
-// Routed-expert compute for experts resident in VRAM (FP8 128x128 block weights, canonical slot layout).
+﻿// Routed-expert compute for experts resident in VRAM (FP8 128x128 block weights, canonical slot layout).
 // Work is described by tasks: one expert and up to 8 tokens (gathered rows of x) with mixing weights.
 //   kernel A: h[task, j, :] = silu(gate . x_j) * (up . x_j)          (bf16, inter dims)
 //   kernel B: out[tok_j, :] += w_j * (down . h[task, j, :])           (f32 atomics: several experts per token)
 #include "common.cuh"
+#include <cstdlib>
 
 #define EXP_MAXTOK 8
 
@@ -113,6 +114,51 @@ __global__ void __launch_bounds__(256) expert_down_kernel(const ExpTask* __restr
     }
 }
 
+// Deterministic variant (device dispatch): a warp owns one output row and walks every task in task order, so the
+// sum over experts has a fixed order (the atomic version's order follows block timing, which prefetch DMA traffic
+// perturbs: run-to-run drift). out[tok, row] = sum_task w * bf(down . h) (overwrites; tokens >= T untouched).
+template <int NT>
+__global__ void __launch_bounds__(256) expert_down_det_kernel(const ExpTask* __restrict__ tasks,
+                                                              const bf16* __restrict__ hbuf, int H, int I, int T,
+                                                              float* __restrict__ out, int ldo, const int* __restrict__ ntask_dev) {
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= H) return;
+    const int ntask = *ntask_dev;
+    const int nbc = (I + 127) >> 7;
+    const int lane = threadIdx.x & 31;
+    float o[EXP_MAXTOK];
+#pragma unroll
+    for (int q = 0; q < EXP_MAXTOK; ++q) o[q] = 0.f;
+    for (int i = 0; i < ntask; ++i) {
+        const ExpTask& tk = tasks[i];
+        const int nt = tk.ntok;
+        const bf16* hs[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) hs[t] = hbuf + ((size_t)i * EXP_MAXTOK + (t < nt ? t : 0)) * I;
+        float acc[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+        fp8_row_dot<NT>(tk.down + (size_t)row * I, tk.down_s + (size_t)(row >> 7) * nbc, I, hs, nt, acc);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < nt) {
+                const float v = tk.wt[t] * round_bf(warp_sum(acc[t]));
+                const int tok = tk.tok[t];
+#pragma unroll
+                for (int q = 0; q < NT; ++q)
+                    if (q == tok) o[q] += v;
+            }
+        }
+    }
+    if (lane < T && lane < NT) {
+        float v = 0.f;
+#pragma unroll
+        for (int q = 0; q < NT; ++q)
+            if (q == lane) v = o[q];
+        out[(size_t)lane * ldo + row] = v;
+    }
+}
+
 MC_EXPORT int moe_core_expert_task_size() { return (int)sizeof(ExpTask); }
 
 // tasks: device array of ExpTask; hbuf: device bf16 [ntasks * 8, I] scratch; max_tok = max ntok over tasks.
@@ -134,7 +180,7 @@ MC_EXPORT void moe_core_experts(const void* tasks, int ntasks, int max_tok, cons
     }
 }
 
-// ───────────────────────── device-side dispatch (round 2e) ─────────────────────────
+// ????????????????????????? device-side dispatch (round 2e) ?????????????????????????
 // The routed experts of a decode layer are dispatched without a host round trip:
 //   dd_build:    top-k (device) + residency table (host-mapped, written by the expert cache) -> task list
 //                (device) for the resident experts, the routing + miss flags (+ x when there are misses)
@@ -154,6 +200,7 @@ struct DdMail {
     int ids[DD_MAXITEMS];
     float w[DD_MAXITEMS];
     unsigned char miss[DD_MAXITEMS];
+    int slot[DD_MAXITEMS];  // round 4: slot read from the residency table (-1 = miss), for MOE_DD_CHECK
 };
 
 struct DdArgs {
@@ -202,6 +249,7 @@ __global__ void __launch_bounds__(256) dd_build_kernel(DdArgs a) {
             if (s_e[j] == e) { lead = j; break; }
         s_lead[tid] = lead;
         bool miss = s_slot[tid] < 0;
+        a.mail->slot[tid] = s_slot[tid];
         a.mail->ids[tid] = e;
         a.mail->w[tid] = wts[tid];
         a.mail->miss[tid] = miss ? 1 : 0;
@@ -341,6 +389,46 @@ __global__ void dd_wait_add_kernel(const int* __restrict__ ctl, const volatile u
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) out[i] += __ldcv(res + i);
 }
 
+// Debug (round 4, MOE_DD_CHECK): after a layer's expert kernels, checksum the first CK_WORDS u32 of every
+// resident slot the dispatch used and compare with the expected checksum of the expert (ck[layer * E + e]).
+// A slot overwritten while (or before) the experts read it shows up as a mismatch: err4 = {count, layer, e, slot}.
+#define DD_CK_WORDS 16384
+__global__ void __launch_bounds__(256) dd_check_kernel(const DdMail* mail, int layer, int E, const uint8_t* pool,
+                                                       long long slot_bytes, const unsigned int* ck, unsigned int* err4) {
+    const int i = blockIdx.x;
+    const int n = (int)(mail->ntok * mail->k);
+    if (i >= n) return;
+    const int sl = mail->slot[i];
+    const int e = mail->ids[i];
+    if (sl < 0 || e < 0 || e >= E) return;
+    const unsigned int* p = reinterpret_cast<const unsigned int*>(pool + (size_t)sl * slot_bytes);
+    unsigned int s = 0;
+    const long long nw = slot_bytes / 4;
+    for (long long w = threadIdx.x; w < nw; w += blockDim.x) s += p[w] * (unsigned int)(2 * w + 1);
+    __shared__ unsigned int red[256];
+    red[threadIdx.x] = s;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && red[0] != ck[(size_t)layer * E + e]) {
+        unsigned int c = atomicAdd(err4, 1u);
+        if (c == 0) { err4[1] = layer; err4[2] = e; err4[3] = sl; }
+    }
+}
+MC_EXPORT void moe_core_dd_check(const void* mail, int layer, int E, const uint8_t* pool, long long slot_bytes,
+                                 const unsigned int* ck, unsigned int* err4, cudaStream_t s) {
+    dd_check_kernel<<<DD_MAXITEMS, 256, 0, s>>>((const DdMail*)mail, layer, E, pool, slot_bytes, ck, err4);
+}
+/// Host checksum matching dd_check_kernel (first DD_CK_WORDS u32 of a packed expert record).
+MC_EXPORT unsigned int moe_core_dd_ck_host(const unsigned char* rec, long long nbytes) {
+    const unsigned int* p = reinterpret_cast<const unsigned int*>(rec);
+    unsigned int s = 0;
+    for (long long w = 0; w < nbytes / 4; ++w) s += p[w] * (unsigned int)(2 * w + 1);
+    return s;
+}
+
 MC_EXPORT int moe_core_dd_sizes(int* mail, int* args) {
     *mail = (int)sizeof(DdMail);
     *args = (int)sizeof(DdArgs);
@@ -357,20 +445,26 @@ MC_EXPORT int moe_core_dd_dispatch(const DdArgs* a, int I, bf16* hbuf, const uns
         dd_wait_add_kernel<<<cdiv(tot, 1024) < 8 ? cdiv(tot, 1024) : 8, 256, 0, s>>>(a->ctl, (const volatile unsigned int*)done, res, a->out, tot, err);
         return 0;
     }
-    dd_build_kernel<<<1, 256, 0, s>>>(*a);
+    if (!(part & 16)) dd_build_kernel<<<1, 256, 0, s>>>(*a);
+    if (part & 8) return 0;  // build only (debug checker runs between build and experts)
     const int warps = 8;
     const int nmax = n + (a->sh_gate ? 1 : 0);
     dim3 ga(nmax, cdiv(I, warps)), gb(nmax, cdiv(a->H, warps));
     const int* ntd = a->ctl;
+    static const int det = getenv("MOE_DD_ATOMIC") ? 0 : 1;
+    const int gd = cdiv(a->H, warps);
     if (a->T <= 1) {
         expert_gate_up_kernel<1><<<ga, warps * 32, 0, s>>>(a->tasks, a->x, a->H, a->H, I, hbuf, ntd);
-        expert_down_kernel<1><<<gb, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->out, a->H, ntd);
+        if (det) expert_down_det_kernel<1><<<gd, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->T, a->out, a->H, ntd);
+        else expert_down_kernel<1><<<gb, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->out, a->H, ntd);
     } else if (a->T <= 4) {
         expert_gate_up_kernel<4><<<ga, warps * 32, 0, s>>>(a->tasks, a->x, a->H, a->H, I, hbuf, ntd);
-        expert_down_kernel<4><<<gb, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->out, a->H, ntd);
+        if (det) expert_down_det_kernel<4><<<gd, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->T, a->out, a->H, ntd);
+        else expert_down_kernel<4><<<gb, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->out, a->H, ntd);
     } else {
         expert_gate_up_kernel<8><<<ga, warps * 32, 0, s>>>(a->tasks, a->x, a->H, a->H, I, hbuf, ntd);
-        expert_down_kernel<8><<<gb, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->out, a->H, ntd);
+        if (det) expert_down_det_kernel<8><<<gd, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->T, a->out, a->H, ntd);
+        else expert_down_kernel<8><<<gb, warps * 32, 0, s>>>(a->tasks, hbuf, a->H, I, a->out, a->H, ntd);
     }
     if (part & 2)
         dd_wait_add_kernel<<<cdiv(tot, 1024) < 8 ? cdiv(tot, 1024) : 8, 256, 0, s>>>(a->ctl, (const volatile unsigned int*)done, res, a->out, tot, err);

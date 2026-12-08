@@ -238,6 +238,22 @@ static inline void dot4_fp8(const uint8_t* w, int cols, const float* srow, const
 
 static inline float silu(float g) { return g / (1.f + std::exp(-g)); }
 
+// f32 -> bf16 -> f32, round to nearest even (as __float2bfloat16_rn; weights/activations are finite).
+static inline float rbf(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    u &= 0xFFFF0000u;
+    float r;
+    std::memcpy(&r, &u, 4);
+    return r;
+}
+// The GPU expert kernels' rounding (HF bf16 reference): h = bf(bf(silu(bf(g))) * bf(u)), output bf(down . h).
+// Round 4: the FP8-direct CPU path rounds at the same points, so a miss computed on the CPU gives (up to f32
+// summation order) the GPU's result; the f32-only CPU path made decode depend on which experts were cached
+// (two identical runs agreed on only ~94-96 % of teacher-forced tokens).
+static inline float h_gpu(float g, float u) { return rbf(rbf(silu(rbf(g))) * rbf(u)); }
+
 // ───────────────────────────── pool ─────────────────────────────
 
 struct Pool;
@@ -482,7 +498,7 @@ static void task_fp8(Pool* p, int tid) {
             dot4_fp8(g, H, gs, x, gg);
             dot4_fp8(up, H, us, x, uu);
             float* hrow = p->H + (size_t)o * I + r0;
-            for (int r = 0; r < 4; r++) hrow[r] = silu(gg[r]) * uu[r];
+            for (int r = 0; r < 4; r++) hrow[r] = h_gpu(gg[r], uu[r]);
         }
     });
     p->barrier();
@@ -499,6 +515,7 @@ static void task_fp8(Pool* p, int tid) {
                 alignas(32) float y[8];
                 dot4_fp8(d, I, ds, h, y);
                 dot4_fp8(d + (size_t)4 * I, I, ds, h, y + 4);
+                for (int r = 0; r < 8; r++) y[r] = rbf(y[r]);
                 float* orow = J.out + (size_t)J.tok_idx[o] * H + r0;
                 _mm256_storeu_ps(orow, _mm256_fmadd_ps(_mm256_load_ps(y), _mm256_set1_ps(J.tok_w[o]), _mm256_loadu_ps(orow)));
             }

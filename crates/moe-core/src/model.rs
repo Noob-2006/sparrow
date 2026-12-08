@@ -1227,10 +1227,30 @@ impl Engine {
         let mut r = rows.start;
         if self.argmax_mode && self.drafting && self.draft_q4.is_some() {
             // int4 draft head: approximate argmax over the full vocabulary (verification stays exact FP8)
+            // (optionally over the pruned draft vocabulary / the first `vrows` rows)
             let (q, sc) = self.draft_q4.as_ref().unwrap();
+            if let Some(dv) = self.draft.as_mut()
+                && vrows > 0
+            {
+                if dv.uploaded < dv.ids.len() {
+                    let a = dv.uploaded;
+                    memcpy_h2d(dv.dev.ptr().offset(a * 4), dv.ids[a..].as_ptr() as *const u8, (dv.ids.len() - a) * 4, s)?;
+                    dv.uploaded = dv.ids.len();
+                }
+                let n = dv.ids.len();
+                for rr in rows.clone() {
+                    gpu::gemv_q4_rows(q.ptr(), sc.ptr(), dv.dev.ptr(), n, h, self.ws.mixed.ptr().offset(rr * h * 2), self.ws.logits.ptr(), s)?;
+                    gpu::argmax_rows(self.ws.logits.ptr(), n, n, 1, self.pin_argmax.as_ptr() as *mut i32, s)?;
+                    s.synchronize()?;
+                    let i = unsafe { *(self.pin_argmax.as_ptr() as *const i32) } as usize;
+                    self.argmax_out.push(dv.ids[i.min(n - 1)]);
+                }
+                return Ok(());
+            }
+            let vn = if vrows > 0 && vrows < v { vrows } else { v };
             for rr in rows.clone() {
-                gpu::gemv_q4(q.ptr(), sc.ptr(), v, h, self.ws.mixed.ptr().offset(rr * h * 2), self.ws.logits.ptr(), s)?;
-                gpu::argmax_rows(self.ws.logits.ptr(), v, v, 1, self.pin_argmax.as_ptr() as *mut i32, s)?;
+                gpu::gemv_q4(q.ptr(), sc.ptr(), vn, h, self.ws.mixed.ptr().offset(rr * h * 2), self.ws.logits.ptr(), s)?;
+                gpu::argmax_rows(self.ws.logits.ptr(), vn, vn, 1, self.pin_argmax.as_ptr() as *mut i32, s)?;
                 s.synchronize()?;
                 let i = unsafe { *(self.pin_argmax.as_ptr() as *const i32) } as u32;
                 self.argmax_out.push(i);

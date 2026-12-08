@@ -185,6 +185,17 @@ pub fn quant_q4_from_fp8(w: &LinW, q: DevPtr, sc: DevPtr, s: &Stream) -> Result<
 }
 
 /// y[r] = Wq4[r] . x for r < rows (one bf16 row x).
+/// y[i] = Wq4[ids[i]] . x for i < n (gathered int4 rows)
+#[allow(clippy::too_many_arguments)]
+pub fn gemv_q4_rows(q: DevPtr, sc: DevPtr, ids: DevPtr, n: usize, cols: usize, x: DevPtr, y: DevPtr, s: &Stream) -> Result<()> {
+    let rc = unsafe { ffi::moe_core_gemv_q4_rows(cp(q), cp(sc), cp(ids), n as i32, cols as i32, cp(x), p(y), s.raw()) };
+    if rc != 0 {
+        bail!("gemv_q4_rows needs cols % 64 == 0");
+    }
+    last_error("gemv_q4_rows")?;
+    Ok(())
+}
+
 pub fn gemv_q4(q: DevPtr, sc: DevPtr, rows: usize, cols: usize, x: DevPtr, y: DevPtr, s: &Stream) -> Result<()> {
     let rc = unsafe { ffi::moe_core_gemv_q4(cp(q), cp(sc), rows as i32, cols as i32, cp(x), p(y), s.raw()) };
     if rc != 0 {

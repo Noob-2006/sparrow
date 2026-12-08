@@ -99,6 +99,8 @@ pub struct DevMoe {
     hbuf: DeviceBuffer,
     bufs: Arc<Bufs>,
     seq: Vec<u32>,
+    /// MOE_DD_CHECK (round 4 debug): expected slot checksums [layers * E] (device) + pinned {count, layer, e, slot}
+    check: Option<(DeviceBuffer, PinnedBuffer)>,
     tx: Option<mpsc::Sender<Job>>,
     th: Option<std::thread::JoinHandle<()>>,
     st: Shared,
@@ -110,11 +112,38 @@ impl DevMoe {
     /// `hooks`: trace / predictor shared with the host MoE path; `n_layers` includes the MTP layer.
     pub fn new(cache: SharedCache, hooks: Arc<Mutex<Hooks>>, cpu: Arc<CpuBackend>, n_layers: usize, n_experts: usize, top_k: usize, max_t: usize) -> Result<Self> {
         dd::check_layout()?;
-        let (table, progress, pool, layout, n_experts, epochs) = {
+        let (table, progress, pool, layout, n_experts, epochs, store) = {
             let c = cache.0.lock();
             let t = c.enable_device_table()?;
             let p = c.device_progress_ptr().ok_or_else(|| anyhow!("no device progress word"))?;
-            (t, p, c.pool_ptr(), c.layout(), n_experts, c.epoch_handle())
+            (t, p, c.pool_ptr(), c.layout(), n_experts, c.epoch_handle(), c.store())
+        };
+        let check = if std::env::var_os("MOE_DD_CHECK").is_some() {
+            let mut ck = vec![0u32; n_layers * n_experts];
+            let mut buf = vec![0u8; layout.total];
+            for l in 0..n_layers.min(store.num_moe_layers()) {
+                for e in 0..n_experts {
+                    let id = ExpertId::new(l, e);
+                    let rec = match store.host_contiguous(id) {
+                        Some(p) => p,
+                        None => {
+                            store.pack_expert(id, &mut buf);
+                            buf.as_ptr()
+                        }
+                    };
+                    ck[l * n_experts + e] = unsafe { moe_core::ffi::moe_core_dd_ck_host(rec, layout.total as i64) };
+                }
+            }
+            let d = DeviceBuffer::new(ck.len() * 4)?;
+            let s = Stream::new()?;
+            moe_api::cuda::memcpy_h2d(d.ptr(), ck.as_ptr() as *const u8, ck.len() * 4, &s)?;
+            s.synchronize()?;
+            let e = PinnedBuffer::new(32)?;
+            unsafe { std::ptr::write_bytes(e.as_ptr(), 0, 32) };
+            eprintln!("[devmoe] MOE_DD_CHECK: slot checksums after every dispatch");
+            Some((d, e))
+        } else {
+            None
         };
         let hidden = layout.hidden;
         let inter = layout.inter;
@@ -152,7 +181,7 @@ impl DevMoe {
                 service(rx, ptrs, st, hooks, cache, cpu, hidden, top_k, max_t);
             })?
         };
-        Ok(Self { table, progress, pool, layout, n_experts, n_layers, hidden, inter, max_t, top_k, epochs, ctl, tasks, hbuf, bufs, seq: vec![0; n_layers], tx: Some(tx), th: Some(th), st })
+        Ok(Self { table, progress, pool, layout, n_experts, n_layers, hidden, inter, max_t, top_k, epochs, ctl, tasks, hbuf, bufs, seq: vec![0; n_layers], check, tx: Some(tx), th: Some(th), st })
     }
 
     pub fn applies(&self, layer: usize, t: usize, top_k: usize) -> bool {
@@ -231,7 +260,22 @@ impl DevMoe {
     /// Enqueue build + resident experts (graph-capturable).
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch(&mut self, layer: usize, x: &Hidden, topk: DevPtr, top_k: usize, shared: Option<&SharedExpertDev>, out_f32: DevPtr, stream: &Stream) -> Result<()> {
-        self.launch(layer, x, topk, top_k, shared, out_f32, 1, stream)
+        let Some((ck, err)) = &self.check else {
+            return self.launch(layer, x, topk, top_k, shared, out_f32, 1, stream);
+        };
+        // checker: build, checksum the slots it picked, then the expert kernels, then checksum again
+        let mail = unsafe { self.bufs.mail.as_ptr().add(layer * MAIL_STRIDE) };
+        let errp = err.as_ptr() as *mut u32;
+        self.launch(layer, x, topk, top_k, shared, out_f32, 1 | 8, stream)?;
+        unsafe { moe_core::ffi::moe_core_dd_check(mail, layer as i32, self.n_experts as i32, self.pool.as_ptr(), self.layout.total as i64, ck.ptr().as_ptr(), errp, stream.raw()) };
+        self.launch(layer, x, topk, top_k, shared, out_f32, 1 | 16, stream)?;
+        unsafe { moe_core::ffi::moe_core_dd_check(mail, layer as i32, self.n_experts as i32, self.pool.as_ptr(), self.layout.total as i64, ck.ptr().as_ptr(), errp.wrapping_add(4), stream.raw()) };
+        Ok(())
+    }
+
+    /// MOE_DD_CHECK result: (mismatches, first layer, expert, slot).
+    pub fn check_report(&self) -> Option<[u32; 8]> {
+        self.check.as_ref().map(|(_, e)| unsafe { std::ptr::read_volatile(e.as_ptr() as *const [u32; 8]) })
     }
 
     /// Host side of one executed dispatch. `begin`: tokens of a new step (layer 0).
@@ -281,6 +325,9 @@ impl DevMoe {
 impl Drop for DevMoe {
     fn drop(&mut self) {
         let _ = self.drain(false);
+        if let Some(r) = self.check_report() {
+            eprintln!("[devmoe] MOE_DD_CHECK before experts: {} mismatches (first: layer {} expert {} slot {}); after: {} (first: layer {} expert {} slot {})", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        }
         self.tx.take();
         if let Some(t) = self.th.take() {
             let _ = t.join();

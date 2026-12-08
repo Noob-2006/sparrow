@@ -7,6 +7,7 @@
 //   hc_inject_norm  : [MoE combine] + X += y * inject + the next module's grouped RMSNorm, one launch.
 // Rounding points are identical to the unfused kernels (only f32 summation order of GEMV dots may differ).
 #include "common.cuh"
+#include <cstdlib>
 
 #define MS_MAX 6
 
@@ -20,7 +21,7 @@ struct MultiSeg {
 };
 
 // Dot products of one weight row with T input rows (warp-wide; result valid in all lanes after warp_sum).
-template <int NT>
+template <int NT, int UNR = 2>
 __device__ __forceinline__ void row_dot(const LinW& W, int row, const bf16* __restrict__ x, int ldx, int T,
                                         float* acc) {
     const int lane = threadIdx.x & 31;
@@ -32,7 +33,7 @@ __device__ __forceinline__ void row_dot(const LinW& W, int row, const bf16* __re
         const int nbc = (cols + 127) >> 7;
         const float* srow = W.s + (size_t)(row >> 7) * nbc;
         const int nch = cols >> 4;
-#pragma unroll 2
+#pragma unroll UNR
         for (int c = lane; c < nch; c += 32) {
             uint4 wv = __ldg(reinterpret_cast<const uint4*>(wrow) + c);
             const int col0 = c << 4;
@@ -104,7 +105,7 @@ struct Prologue {
     int act_sigmoid;
 };
 
-template <int NT, int PRO>
+template <int NT, int PRO, int UNR = 2>
 __global__ void __launch_bounds__(256) gemv_multi_kernel(MultiSeg M, const bf16* __restrict__ xg, int ldx, int T,
                                                          Prologue P) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -156,7 +157,7 @@ __global__ void __launch_bounds__(256) gemv_multi_kernel(MultiSeg M, const bf16*
         if (i < M.nseg && grow >= M.row0[i]) sgi = i;
     const int row = grow - M.row0[sgi];
     float acc[NT];
-    row_dot<NT>(M.w[sgi], row, x, lx, T, acc);
+    row_dot<NT, UNR>(M.w[sgi], row, x, lx, T, acc);
     if ((threadIdx.x & 31) == 0) {
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
@@ -257,6 +258,89 @@ __global__ void __launch_bounds__(256) hc_up_mix_kernel(LinW up, const float* __
     }
 }
 
+// Same as hc_up_mix_kernel for FP8 up with R == 256 (16 chunks of 16 columns: row_dot leaves lanes 16..31 idle):
+// the two half-warps compute streams s and s+1 at once. Bit-identical: each lane's chunk dot is unchanged, the
+// 16-lane butterfly equals warp_sum when lanes 16..31 hold 0, and lane 0 adds the stream terms in order.
+template <int NT>
+__global__ void __launch_bounds__(256) hc_up_mix_hw_kernel(LinW up, const float* __restrict__ d, int ldd, int R,
+                                                           const bf16* __restrict__ xn, int H, int S, int T,
+                                                           bf16* __restrict__ mixed, int ldm) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    bf16* a = reinterpret_cast<bf16*>(smem_raw);
+    for (int i = threadIdx.x; i < T * R; i += blockDim.x) {
+        int t = i / R, r = i - t * R;
+        float v = round_bf(round_bf(d[(size_t)t * ldd + r]) / (float)S);
+        a[i] = f2bf(silu_f(v));
+    }
+    __syncthreads();
+    const int h = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (h >= H) return;
+    const int lane = threadIdx.x & 31, half = lane >> 4, c = lane & 15;
+    const int nbc = (R + 127) >> 7;
+    const int col0 = c << 4;
+    float sum[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) sum[t] = 0.f;
+    for (int s0 = 0; s0 < S; s0 += 2) {
+        const int s = s0 + half;
+        float acc[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = 0.f;
+        if (s < S) {
+            const int row = s * H + h;
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>((const uint8_t*)up.w + (size_t)row * R) + c);
+            const float sc = __ldg(up.s + (size_t)(row >> 7) * nbc + (col0 >> 7));
+            float wf[16];
+            const uint32_t wr[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 x0 = fp8x2_to_f2((uint16_t)(wr[i] & 0xffff));
+                float2 x1 = fp8x2_to_f2((uint16_t)(wr[i] >> 16));
+                wf[4 * i + 0] = x0.x; wf[4 * i + 1] = x0.y; wf[4 * i + 2] = x1.x; wf[4 * i + 3] = x1.y;
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t < T) {
+                    const uint4* xp = reinterpret_cast<const uint4*>(a + (size_t)t * R + col0);
+                    uint4 x0 = xp[0], x1 = xp[1];
+                    const bf16* xa = reinterpret_cast<const bf16*>(&x0);
+                    const bf16* xb = reinterpret_cast<const bf16*>(&x1);
+                    float p = 0.f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) p = fmaf(wf[i], bf2f(xa[i]), p);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) p = fmaf(wf[8 + i], bf2f(xb[i]), p);
+                    acc[t] = fmaf(p, sc, acc[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < T) {
+                float v = acc[t];
+#pragma unroll
+                for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                float term = 0.f;
+                if (s < S) {
+                    const size_t idx = (size_t)t * S * H + (size_t)s * H + h;
+                    const float m = round_bf(sigmoid_f(round_bf(v)));
+                    term = round_bf(m * bf2f(xn[idx]));
+                }
+                const float t1 = __shfl_sync(0xffffffffu, term, 16);
+                if (lane == 0) {
+                    sum[t] += term;
+                    if (s0 + 1 < S) sum[t] += t1;
+                }
+            }
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (t < T) mixed[(size_t)t * ldm + h] = f2bf(sum[t] / (float)S);
+    }
+}
+
 MC_EXPORT int moe_core_hc_up_mix(LinW up, const float* d, int ldd, int R, const bf16* xn, int H, int S, int T,
                                  bf16* mixed, int ldm, cudaStream_t s) {
     if (T <= 0) return 0;
@@ -266,6 +350,14 @@ MC_EXPORT int moe_core_hc_up_mix(LinW up, const float* d, int ldd, int R, const 
     if (sm > 48 * 1024) return -3;
     const int warps = 8;
     const int grid = cdiv(H, warps);
+    static const int hw = getenv("MOE_HC_UP_OLD") ? 0 : 1;
+    if (hw && up.fmt == FMT_FP8 && R == 256) {
+        if (T <= 1) hc_up_mix_hw_kernel<1><<<grid, warps * 32, sm, s>>>(up, d, ldd, R, xn, H, S, T, mixed, ldm);
+        else if (T <= 2) hc_up_mix_hw_kernel<2><<<grid, warps * 32, sm, s>>>(up, d, ldd, R, xn, H, S, T, mixed, ldm);
+        else if (T <= 4) hc_up_mix_hw_kernel<4><<<grid, warps * 32, sm, s>>>(up, d, ldd, R, xn, H, S, T, mixed, ldm);
+        else hc_up_mix_hw_kernel<8><<<grid, warps * 32, sm, s>>>(up, d, ldd, R, xn, H, S, T, mixed, ldm);
+        return 0;
+    }
     if (T <= 1) hc_up_mix_kernel<1><<<grid, warps * 32, sm, s>>>(up, d, ldd, R, xn, H, S, T, mixed, ldm);
     else if (T <= 2) hc_up_mix_kernel<2><<<grid, warps * 32, sm, s>>>(up, d, ldd, R, xn, H, S, T, mixed, ldm);
     else if (T <= 4) hc_up_mix_kernel<4><<<grid, warps * 32, sm, s>>>(up, d, ldd, R, xn, H, S, T, mixed, ldm);
