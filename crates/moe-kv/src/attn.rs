@@ -46,6 +46,21 @@ pub const SELW: usize = 512;
 pub const RING: usize = 4096;
 pub const PROJ_W: usize = 9856;
 const MAX_TQ: usize = 8;
+/// Most split-K partitions of one decode row's selected tokens (attn_kernel grid z).
+pub(crate) const MAX_SPLIT: usize = 64;
+
+/// Round 4: split-K partitions for `n` decode rows (of a `t`-row call). The old fixed 16 (t == 1) / 4 (t <= 8)
+/// launched only 2*T*4 = 24 blocks for a 3-row MTP verify on a 34-SM GPU (~345 us per layer at 256K). Aim for
+/// ~192 blocks (T * NKV(2) * nsplit); a split owns at least one 32-token tile of the ~2K selected tokens, and empty
+/// splits (short contexts) only publish m = -inf, which the combine skips. Depends on the row count only, so a
+/// captured graph replays the same launch.
+fn decode_splits(t: usize, n: usize) -> usize {
+    if n > MAX_TQ {
+        return 1;
+    }
+    let _ = t;
+    (96 / n.max(1)).clamp(4, MAX_SPLIT)
+}
 const ROWSTATE_BYTES: usize = 32;
 
 #[derive(Debug, Clone)]
@@ -307,7 +322,7 @@ struct Ws {
 impl Ws {
     fn new(chunk: usize, max_groups: usize, max_blocks: usize, stage_blocks: usize, hot: usize, gbytes: usize) -> Result<Self> {
         let cap = unsafe { ffi::moe_kv_cap() } as usize;
-        let ns = MAX_TQ * 16 * 16;
+        let ns = MAX_TQ * 16 * MAX_SPLIT;
         Ok(Self {
             proj: DeviceBuffer::new(chunk * PROJ_W * 2)?,
             q: DeviceBuffer::new(chunk * 4096 * 2)?,
@@ -1664,7 +1679,7 @@ impl SparseAttention {
         let sl = &self.seqs[&seq].layers[li];
         let ws = &self.ws;
         let n = r1 - r0;
-        let nsplit = if t == 1 { 16 } else if n <= MAX_TQ { 4 } else { 1 };
+        let nsplit = decode_splits(t, n) as i32;
         let qoff = r0 * 4096 * 2;
         let mut table = sl.table.ptr();
         let mut glocal: *const u64 = std::ptr::null();
@@ -2133,6 +2148,11 @@ impl SparseAttention {
         sync_at(s, 1852)?;
         rep.seconds = t0.elapsed().as_secs_f64();
         Ok(rep)
+    }
+
+    /// Round 4: number of blocks of `seq` over all layers (complete or not).
+    pub fn seq_blocks(&self, seq: SeqId) -> usize {
+        self.seqs.get(&seq).map_or(0, |s| s.layers.iter().map(|l| l.blocks.len()).sum())
     }
 
     /// Number of complete blocks of `seq` (all layers) that live only on NVMe.

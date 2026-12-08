@@ -1,5 +1,5 @@
 //! Static memory accounting for the KV/sparse-attention subsystem (no allocation).
-use crate::attn::{KvOptions, PROJ_W, RING, SELW};
+use crate::attn::{KvOptions, MAX_SPLIT, PROJ_W, RING, SELW};
 use crate::tier::{BT, RAW_BYTES};
 
 pub const CAP: usize = 4096;
@@ -43,7 +43,7 @@ pub fn workspace_bytes(chunk: usize, max_groups: usize, max_blocks: usize, stage
 
 /// Workspace bytes allocated by `SparseAttention` for K/V format `f` (must mirror attn::Ws::new).
 pub fn workspace_bytes_fmt(chunk: usize, max_groups: usize, max_blocks: usize, stage_blocks: usize, f: crate::tq::KvFormat) -> usize {
-    let ns = MAX_TQ * 16 * 16;
+    let ns = MAX_TQ * 16 * MAX_SPLIT;
     let hot = f.hot_bytes();
     let stage = stage_blocks * hot + max_blocks.max(1) * 9 + stage_blocks.max(1) * 8 + 4;
     chunk * PROJ_W * 2

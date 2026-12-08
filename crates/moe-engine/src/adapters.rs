@@ -393,14 +393,19 @@ impl SplitAttention {
         let (m, _) = self.ids(a)?;
         let AttnImpl::Sparse(sp) = &mut self.main else { anyhow::bail!("warm_up needs sparse attention") };
         let nl = sp.layers().len().max(1);
-        // half of the hot pool for the most recent blocks; promotion fills the rest from real selections
-        let hot = sp.opts.hot_blocks / 2 / nl;
+        // half of the hot pool for the most recent blocks; promotion fills the rest from real selections.
+        // Round 4: when the whole KV fits in 85 % of the hot pool, take all of it (sparse selections are spread
+        // over the full context, so "recent" blocks miss most of what decode reads; the rest came zero-copy over PCIe)
+        let total = sp.seq_blocks(m);
+        let hot = if total > 0 && total * 100 <= sp.opts.hot_blocks * 85 { usize::MAX } else { sp.opts.hot_blocks / 2 / nl };
         let r1 = sp.warm_up(m, hot, s)?;
         let r2 = match (b, &mut self.mtp) {
             (Some(b), Some(AttnImpl::Sparse(mt))) => {
                 let (_, q) = self.seqs.get(&b).copied().ok_or_else(|| anyhow::anyhow!("unknown attention seq {b}"))?;
-                let hot = mt.opts.hot_blocks / 2;
-                Some(mt.warm_up(q.unwrap(), hot, s)?)
+                let q = q.unwrap();
+                let total = mt.seq_blocks(q);
+                let hot = if total > 0 && total * 100 <= mt.opts.hot_blocks * 85 { usize::MAX } else { mt.opts.hot_blocks / 2 };
+                Some(mt.warm_up(q, hot, s)?)
             }
             _ => None,
         };
