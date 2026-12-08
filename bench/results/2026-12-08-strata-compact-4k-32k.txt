@@ -1,0 +1,26 @@
+﻿[strata] chars/token ~ 3.63
+{"engine": "strata", "ctx_target": 4096, "prompt_tokens": 4946, "ttft_s": 2.91, "prefill_tok_s": 1700.1, "completion_tokens": 512, "chunks": 507, "decode_tok_s": 89.4, "usage_reported": true, "extra": {"timings": {"cache_n": 0, "prompt_n": 4946, "prompt_ms": 2868.4, "prompt_per_token_ms": 0.58, "prompt_per_second": 1724.3, "predicted_n": 512, "predicted_ms": 5716.7, "predicted_per_token_ms": 11.165, "predicted_per_second": 89.6, "draft_n": 419, "draft_n_accepted": 248}}}
+{"engine": "strata", "ctx_target": 32768, "prompt_tokens": 36322, "ttft_s": 21.94, "prefill_tok_s": 1655.2, "completion_tokens": 512, "chunks": 505, "decode_tok_s": 91.2, "usage_reported": true, "extra": {"timings": {"cache_n": 0, "prompt_n": 36322, "prompt_ms": 21898.6, "prompt_per_token_ms": 0.603, "prompt_per_second": 1658.6, "predicted_n": 512, "predicted_ms": 5600.2, "predicted_per_token_ms": 10.938, "predicted_per_second": 91.4, "draft_n": 415, "draft_n_accepted": 259}}}
+Traceback (most recent call last):
+  File "C:\dev\strata\bench_pd.py", line 65, in <module>
+    t0, tf, te, chunks, u, extra = run(nchars, max_new)
+                                   ~~~^^^^^^^^^^^^^^^^^
+  File "C:\dev\strata\bench_pd.py", line 35, in run
+    with urllib.request.urlopen(req, timeout=7200) as r:
+         ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\wushe\AppData\Local\Programs\Python\Python313\Lib\urllib\request.py", line 189, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\wushe\AppData\Local\Programs\Python\Python313\Lib\urllib\request.py", line 495, in open
+    response = meth(req, response)
+  File "C:\Users\wushe\AppData\Local\Programs\Python\Python313\Lib\urllib\request.py", line 604, in http_response
+    response = self.parent.error(
+        'http', request, response, code, msg, hdrs)
+  File "C:\Users\wushe\AppData\Local\Programs\Python\Python313\Lib\urllib\request.py", line 533, in error
+    return self._call_chain(*args)
+           ~~~~~~~~~~~~~~~~^^^^^^^
+  File "C:\Users\wushe\AppData\Local\Programs\Python\Python313\Lib\urllib\request.py", line 466, in _call_chain
+    result = func(*args)
+  File "C:\Users\wushe\AppData\Local\Programs\Python\Python313\Lib\urllib\request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 400: Bad Request

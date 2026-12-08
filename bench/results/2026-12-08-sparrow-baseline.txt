@@ -1,0 +1,5 @@
+﻿[sparrow] chars/token ~ 2.98
+{"engine": "sparrow", "ctx_target": 4096, "prompt_tokens": 3947, "ttft_s": 2.59, "prefill_tok_s": 1522.0, "completion_tokens": 512, "chunks": 285, "decode_tok_s": 55.6, "usage_reported": true, "extra": {}}
+{"engine": "sparrow", "ctx_target": 32768, "prompt_tokens": 30989, "ttft_s": 14.5, "prefill_tok_s": 2137.0, "completion_tokens": 512, "chunks": 264, "decode_tok_s": 59.5, "usage_reported": true, "extra": {}}
+[sparrow] chars/token ~ 3.20
+{"engine": "sparrow", "ctx_target": 250000, "prompt_tokens": 256447, "ttft_s": 139.95, "prefill_tok_s": 1832.4, "completion_tokens": 512, "chunks": 287, "decode_tok_s": 48.4, "usage_reported": true, "extra": {}}

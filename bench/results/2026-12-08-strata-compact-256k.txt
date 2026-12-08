@@ -1,0 +1,2 @@
+﻿[strata] chars/token ~ 3.20
+{"engine": "strata", "ctx_target": 250000, "prompt_tokens": 251017, "ttft_s": 203.1, "prefill_tok_s": 1235.9, "completion_tokens": 512, "chunks": 505, "decode_tok_s": 65.3, "usage_reported": true, "extra": {"timings": {"cache_n": 0, "prompt_n": 251017, "prompt_ms": 202880.1, "prompt_per_token_ms": 0.808, "prompt_per_second": 1237.3, "predicted_n": 512, "predicted_ms": 7821.4, "predicted_per_token_ms": 15.276, "predicted_per_second": 65.5, "draft_n": 428, "draft_n_accepted": 239}}}
