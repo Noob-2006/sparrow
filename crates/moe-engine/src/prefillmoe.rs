@@ -142,6 +142,22 @@ impl PrefillMoe {
         })
     }
 
+    /// Free the staging pool (re-allocated by the next prefill call): decode then has its VRAM. Returns bytes freed.
+    pub fn release_stage(&mut self) -> Result<usize> {
+        let Some(st) = self.stage.as_ref() else { return Ok(0) };
+        let n = st.len();
+        self.copy.synchronize()?;
+        moe_api::cuda::device_synchronize()?;
+        self.stage = None;
+        self.pre = None;
+        self.pre_cap = 0;
+        self.ready.clear();
+        self.free.clear();
+        self.free_used.clear();
+        self.pre_ready.clear();
+        Ok(n)
+    }
+
     /// Staging VRAM (allocated, or wanted before the first call).
     pub fn staging_bytes(&self) -> usize {
         self.stage.as_ref().map(|s| s.len()).unwrap_or(self.want_slots * self.lay.total)

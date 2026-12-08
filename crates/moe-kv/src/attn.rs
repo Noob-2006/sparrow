@@ -59,6 +59,9 @@ fn decode_splits(t: usize, n: usize) -> usize {
         return 1;
     }
     let _ = t;
+    if n > 1 && std::env::var_os("MOE_ATTN_SPLIT1").is_some() {
+        return 1;
+    }
     (96 / n.max(1)).clamp(4, MAX_SPLIT)
 }
 const ROWSTATE_BYTES: usize = 32;

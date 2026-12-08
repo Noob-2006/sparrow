@@ -20,6 +20,7 @@ use crate::sampler::{Dist, PenaltyState, Sampler, SamplingParams, verify_draft};
 use anyhow::{Result, bail};
 use moe_api::{CausalLm, ExpertId, ForwardOut, Hidden, MmInput, SeqId, TextConfig};
 use std::collections::HashMap;
+use std::time::Instant;
 
 /// `CausalLm` plus an optional chained-MTP entry point.
 ///
@@ -32,6 +33,18 @@ use std::collections::HashMap;
 pub trait SpecLm: CausalLm {
     fn mtp_draft_chain(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(Vec<f32>, Option<Hidden>)> {
         Ok((self.mtp_draft(seq, hidden, next_token)?, None))
+    }
+    /// Greedy draft (ADDED, round 4): the argmax token of `mtp_draft_chain` (implementations may compute it on the
+    /// device and skip the logits copy). Default: host argmax over `mtp_draft_chain`.
+    fn mtp_draft_argmax(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(u32, Option<Hidden>)> {
+        let (l, h) = self.mtp_draft_chain(seq, hidden, next_token)?;
+        let mut b = 0;
+        for (i, &x) in l.iter().enumerate() {
+            if x > l[b] {
+                b = i;
+            }
+        }
+        Ok((b as u32, h))
     }
     /// Round 3 (continuous batching): most rows one `forward_batch` call takes (sum over its items).
     /// Deepest rollback `truncate` supports right after a forward (speculation drafts at most this many tokens;
@@ -208,19 +221,99 @@ impl Default for SpecConfig {
 pub struct AdaptiveK {
     pub alpha: [f32; 3],
     pub ema: f32,
+    /// round 4: measured costs (s). EMA of one draft call; decayed least-squares sums [w, x, y, xx, xy] of the
+    /// verify-cost model t(T) = a + b (T - 1) over every step of length T (T = 1: plain step).
+    t_draft: f64,
+    fit: [f64; 5],
+    seen: [bool; 4],
+    long_run: [(u64, u64); 3],
+    steps: u64,
 }
 
 impl Default for AdaptiveK {
     fn default() -> Self {
-        Self { alpha: [0.7, 0.6, 0.5], ema: 0.1 }
+        Self { alpha: [0.7, 0.6, 0.5], ema: 0.1, t_draft: 0.0, fit: [0.0; 5], seen: [false; 4], long_run: [(0, 0); 3], steps: 0 }
     }
 }
 
 impl AdaptiveK {
+    /// Measured mode is used once this many verifies are in the model.
+    const MEASURED_MIN: f64 = 6.0;
+
+    /// One draft call took `dt` seconds.
+    pub fn note_draft(&mut self, dt: f64) {
+        self.t_draft = if self.t_draft > 0.0 { 0.9 * self.t_draft + 0.1 * dt } else { dt };
+    }
+
+    /// A step that forwarded `t` tokens (1 = plain step) took `dt` seconds. The first step of each length (CUDA
+    /// graph capture, cold) is skipped; later ones are winsorized against the model.
+    pub fn note_verify(&mut self, t: usize, dt: f64) {
+        let i = t.clamp(1, 4) - 1;
+        if !self.seen[i] {
+            self.seen[i] = true;
+            return;
+        }
+        let x = i as f64;
+        let dt = if self.fit[0] > 4.0 {
+            let (a, b) = self.verify_model();
+            dt.clamp(0.7 * (a + b * x), 1.3 * (a + b * x))
+        } else {
+            dt
+        };
+        for v in self.fit.iter_mut() {
+            *v *= 0.97;
+        }
+        self.fit[0] += 1.0;
+        self.fit[1] += x;
+        self.fit[2] += dt;
+        self.fit[3] += x * x;
+        self.fit[4] += x * dt;
+    }
+
+    fn verify_model(&self) -> (f64, f64) {
+        let [w, x, y, xx, xy] = self.fit;
+        if w <= 0.0 {
+            return (0.02, 0.005);
+        }
+        let den = w * xx - x * x;
+        let b = if den > 1e-6 * w * w { (w * xy - x * y) / den } else { f64::NAN };
+        let (a, b) = if b.is_finite() { ((y - b * x) / w, b) } else { let a = (y / w) / (1.0 + 0.25 * x / w); (a, 0.25 * a) };
+        let a = a.max(1e-4);
+        (a, b.clamp(0.05 * a, 0.4 * a))
+    }
+
+    /// k (0 = plain step) maximising expected tokens per second from the measured costs, or None while too few
+    /// steps are measured.
+    fn choose_measured(&self, max_k: usize) -> Option<usize> {
+        if self.fit[0] < Self::MEASURED_MIN || self.t_draft <= 0.0 {
+            return None;
+        }
+        // explore a deeper depth now and then so a k that starts paying is found again
+        if max_k > 1 && self.steps % 64 == 63 {
+            return Some(2 + ((self.steps / 64) as usize % (max_k - 1)));
+        }
+        let (a, b) = self.verify_model();
+        let mut best = (0usize, 1.0 / a);
+        let (mut expected, mut prod) = (1.0, 1.0);
+        for k in 1..=max_k {
+            prod *= self.alpha[k - 1] as f64;
+            expected += prod;
+            let rate = expected / (k as f64 * self.t_draft + a + b * k as f64);
+            if rate > best.1 * 1.001 {
+                best = (k, rate);
+            }
+        }
+        Some(best.0)
+    }
+
+    /// k for the next step; 0 (plain step) only in measured mode.
     pub fn choose(&self, cfg: &SpecConfig, max_k: usize) -> usize {
         let max_k = max_k.min(cfg.max_k).clamp(1, 3);
         if !cfg.adaptive {
             return max_k;
+        }
+        if let Some(k) = self.choose_measured(max_k) {
+            return k;
         }
         let mut best = (1usize, 0f32);
         let mut expected = 1.0f32;
@@ -238,10 +331,22 @@ impl AdaptiveK {
     }
     /// `drafted` drafts were verified, the first `accepted` of them accepted.
     pub fn update(&mut self, drafted: usize, accepted: usize) {
+        self.steps += 1;
+        let measured = self.fit[0] >= Self::MEASURED_MIN;
+        // measured mode: slow EMA (misses are barely autocorrelated) and depths not drafted relax toward their
+        // long-run acceptance, so a short run of misses does not park the controller at a small k
+        let ema = if measured { 0.03 } else { self.ema };
+        for d in drafted.min(3)..3 {
+            let (n, h) = self.long_run[d];
+            let mean = if n >= 8 { h as f32 / n as f32 } else { [0.7, 0.6, 0.5][d] };
+            self.alpha[d] += 0.1 * (mean - self.alpha[d]);
+        }
         for d in 0..drafted.min(3) {
-            let hit = if d < accepted { 1.0 } else { 0.0 };
-            self.alpha[d] = (1.0 - self.ema) * self.alpha[d] + self.ema * hit;
-            if d >= accepted {
+            let hit = d < accepted;
+            self.long_run[d].0 += 1;
+            self.long_run[d].1 += hit as u64;
+            self.alpha[d] = (1.0 - ema) * self.alpha[d] + ema * if hit { 1.0 } else { 0.0 };
+            if !hit {
                 break; // deeper depths were not evaluated conditionally
             }
         }
@@ -472,7 +577,88 @@ impl Generation {
             }
         }
         let k = self.kctl.choose(&self.cfg, max_k);
+        if k == 0 {
+            self.kctl.update(0, 0);
+            return self.plain_step(lm);
+        }
+        if self.fast_greedy() {
+            return self.spec_step_argmax(lm, k);
+        }
         self.spec_step(lm, k)
+    }
+
+    /// Greedy without penalties on a text sequence: drafts and verify take device-side argmaxes (4 bytes per row
+    /// instead of the logits and a host distribution per row).
+    fn fast_greedy(&self) -> bool {
+        self.sampler.params.argmax_only() && self.rope_delta == 0
+    }
+
+    /// `spec_step` for `fast_greedy` generations (same tokens: greedy acceptance of the longest matching prefix).
+    fn spec_step_argmax(&mut self, lm: &mut dyn SpecLm, k: usize) -> Result<Vec<u32>> {
+        let mut drafts: Vec<u32> = Vec::with_capacity(k);
+        let mut h = self.hidden;
+        let mut tok = self.pending;
+        let t0 = Instant::now();
+        for _ in 0..k {
+            let (d, nh) = lm.mtp_draft_argmax(self.seq, &h, tok)?;
+            self.stats.mtp_calls += 1;
+            drafts.push(d);
+            tok = d;
+            match nh {
+                Some(x) => h = x,
+                None if self.cfg.reuse_hidden_for_chain => {}
+                None => break,
+            }
+        }
+        let k = drafts.len();
+        if k > 0 {
+            self.kctl.note_draft(t0.elapsed().as_secs_f64() / k as f64);
+        }
+        if let Some(hinter) = self.hinter.as_mut() {
+            let dq: Vec<(u32, f32)> = drafts.iter().map(|&d| (d, 1.0)).collect(); // greedy: q(d) = 1
+            let hints = hinter.hints(&dq);
+            if !hints.is_empty() {
+                lm.hint_experts(&hints);
+            }
+        }
+        let mut input = Vec::with_capacity(k + 1);
+        input.push(self.pending);
+        input.extend_from_slice(&drafts);
+        let t1 = Instant::now();
+        let (am, hid) = lm.forward_argmax(self.seq, &input)?;
+        self.stats.forwards += 1;
+        if am.len() != k + 1 {
+            bail!("verify forward returned {} argmax rows (expected {})", am.len(), k + 1);
+        }
+        let mut accepted = 0;
+        while accepted < k && am[accepted] == drafts[accepted] {
+            accepted += 1;
+        }
+        let emitted: Vec<u32> = am[..=accepted].to_vec();
+        let keep = self.n + 1 + accepted;
+        if accepted < k {
+            lm.truncate(self.seq, keep)?;
+        }
+        self.kctl.note_verify(k + 1, t1.elapsed().as_secs_f64());
+        for &t in &emitted {
+            self.pen.push(t);
+        }
+        self.n = keep;
+        self.hidden = hidden_row(&hid, accepted);
+        self.hidden_fresh = true;
+        self.pending = *emitted.last().unwrap();
+        self.kctl.update(k, accepted);
+        self.stats.spec_steps += 1;
+        self.stats.drafted += k as u64;
+        self.stats.accepted += accepted as u64;
+        for d in 0..k {
+            self.stats.drafted_at[d] += 1;
+            if d < accepted {
+                self.stats.accepted_at[d] += 1;
+            }
+        }
+        self.stats.emitted += emitted.len() as u64;
+        Ok(emitted)
     }
 
     /// Main-model forward of `tokens` at cache index `self.n` (explicit MRoPE positions after a multimodal prompt).
@@ -485,7 +671,22 @@ impl Generation {
     }
 
     fn plain_step(&mut self, lm: &mut dyn SpecLm) -> Result<Vec<u32>> {
+        let t0 = Instant::now();
+        if self.fast_greedy() {
+            let (am, hid) = lm.forward_argmax(self.seq, &[self.pending])?;
+            self.kctl.note_verify(1, t0.elapsed().as_secs_f64());
+            self.stats.forwards += 1;
+            self.n += 1;
+            let t = *am.first().ok_or_else(|| anyhow::anyhow!("plain step returned no argmax row"))?;
+            self.pen.push(t);
+            self.pending = t;
+            self.hidden = hidden_row(&hid, 0);
+            self.hidden_fresh = true;
+            self.stats.emitted += 1;
+            return Ok(vec![t]);
+        }
         let out = self.forward(lm, &[self.pending], false)?;
+        self.kctl.note_verify(1, t0.elapsed().as_secs_f64());
         self.stats.forwards += 1;
         self.n += 1;
         let t = self.sampler.sample(&out.logits[..self.vocab], &self.pen);
@@ -504,6 +705,7 @@ impl Generation {
         let mut qs: Vec<Dist> = Vec::with_capacity(k);
         let mut h = self.hidden;
         let mut tok = self.pending;
+        let td0 = Instant::now();
         for i in 0..k {
             let (ql, nh) = lm.mtp_draft_chain(self.seq, &h, tok)?;
             self.stats.mtp_calls += 1;
@@ -529,6 +731,9 @@ impl Generation {
             self.pen.pop(d);
         }
         let k = drafts.len();
+        if k > 0 {
+            self.kctl.note_draft(td0.elapsed().as_secs_f64() / k as f64);
+        }
         if let Some(hinter) = self.hinter.as_mut() {
             let dq: Vec<(u32, f32)> = drafts.iter().zip(&qs).map(|(&d, q)| (d, q.prob(d))).collect();
             let hints = hinter.hints(&dq);
@@ -540,6 +745,7 @@ impl Generation {
         let mut input = Vec::with_capacity(k + 1);
         input.push(self.pending);
         input.extend_from_slice(&drafts);
+        let tv0 = Instant::now();
         let out = self.forward(lm, &input, true)?;
         self.stats.forwards += 1;
         if out.n_out != k + 1 || out.logits.len() != (k + 1) * self.vocab {
@@ -576,6 +782,7 @@ impl Generation {
         if accepted < k {
             lm.truncate(self.seq, keep)?;
         }
+        self.kctl.note_verify(k + 1, tv0.elapsed().as_secs_f64());
         self.n = keep;
         self.hidden = hidden_row(&out.last_hidden, accepted);
         self.hidden_fresh = true;

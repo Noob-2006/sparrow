@@ -46,6 +46,8 @@ pub struct EngineOptions {
     pub mtp: bool,
     pub dense_fp8: bool,
     pub vram_cache_gb: f64,
+    /// greedy MTP drafts use an int4 copy of the FP8 lm_head (~0.27 GB VRAM, taken from the expert-cache budget)
+    pub draft_q4: bool,
     pub expert_pack: PathBuf,
     pub engram_path: PathBuf,
     pub engram_cache_mb: usize,
@@ -97,6 +99,16 @@ pub struct EngineOptions {
     /// TurboQuant 4-bit scan copy for rerank / shadow (instead of the FP8 copy)
     pub kv_idx_tq4: u8,
     pub hot_blocks: usize,
+    /// round 4: size `hot_blocks` from max_context (the whole KV in VRAM when it fits) instead of `hot_blocks`
+    pub hot_auto: bool,
+    /// round 4: size the expert cache to fill VRAM up to `vram_target_gb` instead of `vram_cache_gb`
+    pub cache_auto: bool,
+    /// device-wide VRAM target of the auto sizing (0 = total - 0.88 GB: 16.3 GB on a 17.18 GB card; WDDM starts
+    /// paging device memory near the top, 17.1 GB measured at 23 tok/s)
+    pub vram_target_gb: f64,
+    /// VRAM the model allocates after the expert cache is sized (dense weights, workspaces, graphs, decode
+    /// growth); auto cache sizing keeps this much free
+    pub vram_rest_gb: f64,
     pub warm_blocks: usize,
     pub chunk: usize,
     pub trace: Option<String>,
@@ -147,6 +159,7 @@ impl Default for EngineOptions {
             mtp: true,
             dense_fp8: true,
             vram_cache_gb: 9.0,
+            draft_q4: true,
             expert_pack: crate::default_expert_pack().into(),
             engram_path: crate::default_engram().into(),
             engram_cache_mb: 1024,
@@ -174,6 +187,10 @@ impl Default for EngineOptions {
             kv_format: moe_kv::KvFormat::Fp8,
             kv_idx_tq4: 0,
             hot_blocks: 6144,
+            hot_auto: true,
+            cache_auto: true,
+            vram_target_gb: 0.0,
+            vram_rest_gb: 2.75,
             warm_blocks: 2048,
             chunk: 512,
             trace: None,
@@ -188,7 +205,7 @@ impl Default for EngineOptions {
             prefill_fp8: true,
             chunked_dn: true,
             verbose: true,
-            state_ring: 4,
+            state_ring: 5,
             kv_seqs: 1,
             kv_promote: None,
             kv_promote_quota: true,
@@ -280,6 +297,7 @@ fn note(log: &mut Vec<String>, verbose: bool, s: String) {
 
 impl MoeEngine {
     pub fn load(o: EngineOptions) -> Result<Self> {
+        let mut o = o;
         let t0 = Instant::now();
         let mut log = Vec::new();
         let v = o.verbose;
@@ -310,6 +328,17 @@ impl MoeEngine {
                 let layers: Vec<usize> = (0..nl).filter(|&l| cfg.is_full_attention(l)).collect();
                 // blocks of one layer at max_context
                 let per_layer = o.max_context.div_ceil(moe_kv::tier::BT);
+                if o.hot_auto {
+                    // the whole KV of one max_context sequence in VRAM (+1/64 and 16 blocks for decode) when it takes
+                    // at most 30 % of the VRAM target; sparse selections spread over the whole context, so blocks
+                    // left in pinned RAM are read zero-copy over PCIe on every step
+                    let nm = layers.len().max(1);
+                    let want = per_layer * nm + per_layer * nm / 64 + 16;
+                    let (_, total) = moe_api::cuda::mem_info()?;
+                    let target = vram_target(&o, total);
+                    let cap = (target as f64 * 0.30) as usize / o.kv_format.hot_bytes();
+                    o.hot_blocks = if want <= cap { want } else { cap.max(6144) };
+                }
                 let warm_bytes = o.kv_format.hot_bytes(); // RAM tier block = the hot block of the K/V format
                 let warm = if o.kv_ram_gb > 0.0 {
                     ((o.kv_ram_gb * 1e9) as usize / warm_bytes).max(64)
@@ -354,7 +383,7 @@ impl MoeEngine {
                 let mtp = if o.mtp {
                     // one layer: a tenth of the hot pool, the warm tier sized like one main layer's share
                     let mw = (warm / layers.len().max(1) + 64).max(64);
-                    let k2 = moe_kv::KvOptions { hot_blocks: (o.hot_blocks / 10).max(64), warm_blocks: mw, warm_chunk_blocks: mw.clamp(1, 2048), idx_shadow: 0, ..kv };
+                    let k2 = moe_kv::KvOptions { hot_blocks: (o.hot_blocks / layers.len().max(1) + 32).max(64), warm_blocks: mw, warm_chunk_blocks: mw.clamp(1, 2048), idx_shadow: 0, ..kv };
                     Some(AttnImpl::Sparse(moe_kv::SparseAttention::new(ws.as_ref(), &[nl], k2).context("SparseAttention (MTP layer)")?))
                 } else {
                     None
@@ -392,7 +421,22 @@ impl MoeEngine {
             MoeKind::Naive => MoeInner::Other(Box::new(NaiveMoeLayer::new(store.clone(), kern.clone(), o.naive_slots)?)),
             MoeKind::Hybrid => {
                 let layout = store.layout();
-                let cc = CacheConfig::from_vram_budget((o.vram_cache_gb * (1u64 << 30) as f64) as usize, &layout);
+                // the int4 draft head comes out of the cache budget (same VRAM total as without it)
+                let q4 = if o.draft_q4 && o.mtp && o.dense_fp8 { cfg.vocab_size * cfg.hidden_size * 17 / 32 } else { 0 };
+                let budget = if o.cache_auto {
+                    // fill VRAM up to the target: what is in use now (context, KV, other processes) + what the model
+                    // allocates later (dense weights, workspaces, the int4 draft head) stays out of the cache
+                    let (free, total) = moe_api::cuda::mem_info()?;
+                    let used = total - free;
+                    let rest = (o.vram_rest_gb * 1e9) as usize + q4;
+                    let b = vram_target(&o, total).saturating_sub(used + rest);
+                    note(&mut log, v, format!("VRAM auto: target {:.2} GB, in use {:.2} GB, reserved for the model {:.2} GB -> expert cache {:.2} GB", vram_target(&o, total) as f64 / 1e9, used as f64 / 1e9, rest as f64 / 1e9, b as f64 / 1e9));
+                    o.vram_cache_gb = b as f64 / (1u64 << 30) as f64;
+                    b
+                } else {
+                    ((o.vram_cache_gb * (1u64 << 30) as f64) as usize).saturating_sub(q4)
+                };
+                let cc = CacheConfig::from_vram_budget(budget, &layout);
                 let slots = cc.capacity_slots;
                 let cache = SharedCache::new(GpuExpertCache::new(store.clone(), cc)?);
                 note(&mut log, v, format!("GPU expert cache: {slots} slots ({:.2} GB)", (slots * layout.total) as f64 / 1e9));
@@ -474,7 +518,11 @@ impl MoeEngine {
             }
         };
 
-        let model = Qwen4Model::new(ws, attn, Box::new(pm), ngram, mopts, stream)?;
+        let mut model = Qwen4Model::new(ws, attn, Box::new(pm), ngram, mopts, stream)?;
+        if o.draft_q4 && o.mtp && o.dense_fp8 {
+            model.set_draft_q4(true)?;
+            note(&mut log, v, "MTP drafts: int4 lm_head copy (0.27 GB VRAM; verification stays FP8)".to_string());
+        }
         let load_seconds = t0.elapsed().as_secs_f64();
         note(&mut log, v, format!("loaded in {load_seconds:.1}s; dense weights {:.2} GB VRAM", model.dense_weight_bytes() as f64 / 1e9));
         Ok(Self { model, opts: o, cache: cache_h, moe_probe, attn_probe, step, draft, engram, store: pinned, split: Some(split), load_seconds, log, hist: HashMap::new(), pinned_thread: None, adopt_prefix: None, adopted: Default::default(), multi_seq, dbg_batch: (0, None) })
@@ -543,6 +591,13 @@ impl MoeEngine {
 
     /// `forward_any`; `greedy`: device argmax of every row (returned), no logits.
     fn forward_gen(&mut self, seq: SeqId, tokens: &[u32], all_logits: bool, mm: Option<&MmInput<'_>>, greedy: bool) -> Result<(ForwardOut, Vec<u32>)> {
+        if tokens.len() <= 8 {
+            // decode: give the prefill staging pool back (the next prefill re-allocates it)
+            let n = self.model.trim_moe()?;
+            if n > 0 && self.opts.verbose {
+                eprintln!("[engine] released {:.0} MB of prefill staging VRAM for decode", n as f64 / 1e6);
+            }
+        }
         let mut tokens = tokens;
         if self.adopted.remove(&seq) && mm.is_none() {
             // first forward on a sequence loaded from `adopt_prefix`: skip the cached part of the prompt
@@ -828,6 +883,10 @@ impl moe_serve::SpecLm for MoeEngine {
         }
         Ok((logits, Some(h)))
     }
+    fn mtp_draft_argmax(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(u32, Option<Hidden>)> {
+        let (t, h) = MoeEngine::mtp_draft_argmax(self, seq, hidden, next_token)?;
+        Ok((t, Some(h)))
+    }
     fn max_batch_rows(&self) -> usize {
         moe_core::MAX_BATCH_ROWS
     }
@@ -857,12 +916,18 @@ impl moe_serve::SpecLm for MoeEngine {
             .collect()
     }
     fn max_rollback(&self) -> usize {
-        self.model.options().state_ring - 1
+        // a verify of k+1 rows keeps the states of its last ring-1 lengths: rollback depth <= ring-2
+        self.model.options().state_ring.saturating_sub(2)
     }
     fn take_prefix(&mut self, seq: SeqId) -> Option<Vec<u32>> {
         // the caller skips the cached part itself: later forwards are plain continuations
         if self.adopted.remove(&seq) { self.hist.get(&seq).cloned() } else { None }
     }
+}
+
+/// Device-wide VRAM target of the auto sizing (bytes).
+fn vram_target(o: &EngineOptions, total: usize) -> usize {
+    if o.vram_target_gb > 0.0 { (o.vram_target_gb * 1e9) as usize } else { total.saturating_sub(880_000_000) }
 }
 
 pub fn argmax(v: &[f32]) -> u32 {

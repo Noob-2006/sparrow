@@ -91,6 +91,11 @@ pub trait MoeLayer: Send {
     fn device_flush(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Release transient VRAM (e.g. a prefill staging pool) before decode (ADDED, round 4). Never called during
+    /// stream capture. Returns the bytes freed. Default: nothing to release.
+    fn trim(&mut self) -> Result<usize> {
+        Ok(0)
+    }
 }
 
 /// The full-attention (sparse attention + indexer) sub-block of a full-attention layer.

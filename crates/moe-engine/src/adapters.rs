@@ -136,6 +136,12 @@ impl MoeLayer for PredictiveMoe {
     fn device_capable(&self, n_tokens: usize) -> bool {
         self.dev.as_ref().is_some_and(|d| n_tokens >= 1 && n_tokens <= d.max_t)
     }
+    fn trim(&mut self) -> Result<usize> {
+        match &mut self.prefill {
+            Some(p) => p.release_stage(),
+            None => Ok(0),
+        }
+    }
     fn device_dispatch(&mut self, layer: usize, x: &Hidden, topk: DevPtr, top_k: usize, shared: Option<&SharedExpertDev>, out_f32: DevPtr, stream: &Stream) -> Result<()> {
         match &mut self.dev {
             Some(d) => d.dispatch(layer, x, topk, top_k, shared, out_f32, stream),
@@ -394,17 +400,17 @@ impl SplitAttention {
         let AttnImpl::Sparse(sp) = &mut self.main else { anyhow::bail!("warm_up needs sparse attention") };
         let nl = sp.layers().len().max(1);
         // half of the hot pool for the most recent blocks; promotion fills the rest from real selections.
-        // Round 4: when the whole KV fits in 85 % of the hot pool, take all of it (sparse selections are spread
+        // Round 4: when the whole KV fits in the hot pool (1/64 + 16 blocks to spare for decode), take all of it (sparse selections are spread
         // over the full context, so "recent" blocks miss most of what decode reads; the rest came zero-copy over PCIe)
         let total = sp.seq_blocks(m);
-        let hot = if total > 0 && total * 100 <= sp.opts.hot_blocks * 85 { usize::MAX } else { sp.opts.hot_blocks / 2 / nl };
+        let hot = if total > 0 && total + total / 64 + 16 <= sp.opts.hot_blocks { usize::MAX } else { sp.opts.hot_blocks / 2 / nl };
         let r1 = sp.warm_up(m, hot, s)?;
         let r2 = match (b, &mut self.mtp) {
             (Some(b), Some(AttnImpl::Sparse(mt))) => {
                 let (_, q) = self.seqs.get(&b).copied().ok_or_else(|| anyhow::anyhow!("unknown attention seq {b}"))?;
                 let q = q.unwrap();
                 let total = mt.seq_blocks(q);
-                let hot = if total > 0 && total * 100 <= mt.opts.hot_blocks * 85 { usize::MAX } else { mt.opts.hot_blocks / 2 };
+                let hot = if total > 0 && total + total / 64 + 16 <= mt.opts.hot_blocks { usize::MAX } else { mt.opts.hot_blocks / 2 };
                 Some(mt.warm_up(q, hot, s)?)
             }
             _ => None,

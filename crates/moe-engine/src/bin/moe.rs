@@ -5,7 +5,7 @@
 //!   moe compare A B                                   compare two --dump outputs (logits / tokens)
 //!
 //! engine flags: --model DIR --attn dense|sparse --moe naive|hybrid --ngram mmap|nvme --store pinned|checkpoint
-//!   --mtp on|off --vram-cache-gb N --predictors none|temporal|cross|all --cpu-threads P[,E] --fetch-min-tokens N
+//!   --mtp on|off --vram-cache-gb N (default: auto, fills VRAM to --vram-target-gb) --predictors none|temporal|cross|all --cpu-threads P[,E] --fetch-min-tokens N
 //!   --max-context N --hot-blocks N --warm-blocks N --chunk N --slots N --bf16 --trace FILE --baseline --quiet
 //! run flags: --max-new N --raw --effort off|low|high|xhigh --spec K (MTP speculative decoding, k<=3; 0 = off)
 //!   --temperature T --prompt-file F --prompt-ids 1,2 --dump PATH --force PATH.json --bench-prefill 2048,32768
@@ -18,10 +18,10 @@
 //!   --kv-auto on|off (RAM tier sized to hold max-context) --kv-warm on|off (tier warm-up after prefill / load)
 //!   --prefill-multi on|off (serve: prefill all waiting prompts in one pass, experts streamed once; default on)
 //!   --prefix-shared on|off (sequences loaded from one prefix file share one RAM copy of it; default on)
-//!   --state-ring N (DeltaNet state ring slots, default 4; 2 = less VRAM per sequence, spec k <= 1) --kv-seqs N (size
+//!   --state-ring N (DeltaNet state ring slots, default 5 = spec k <= 3; 3 = less VRAM per sequence, spec k <= 1) --kv-seqs N (size
 //!   the automatic KV RAM tier for N sequences of --max-context) --kv-promote N (RAM->VRAM promotions per layer step;
 //!   0 = zero-copy only) --kv-promote-quota on|off (per-sequence hot-pool quota with many sequences)
-//!   --long-concurrency (preset: tq4 KV + tq4 indexer keys, --state-ring 2, --hot-blocks 12288, --max-context >= 300000;
+//!   --long-concurrency (preset: tq4 KV + tq4 indexer keys, --state-ring 3, --hot-blocks 12288, --max-context >= 300000;
 //!   put it before flags it should not override; `moe serve` also sizes the KV RAM tier for --max-batch sequences)
 //!   moe serve --adopt-prefix BASE: every request starts from a saved prefix (prompts must extend it; /v1/completions
 //!   with token ids)
@@ -31,7 +31,7 @@
 //!   --kv-idx-tq4 off|on|scan (TurboQuant 4-bit indexer keys; scan = bf16 keys + tq4 rerank/shadow scan copy)
 //!   --spec-impl fast|m6 (greedy MTP loop with device argmax + measured-cost adaptive k (default), or M6's
 //!   Generation) --draft-rows N (greedy drafts score only the first N vocabulary rows; 0 = all)
-//!   --draft-q4 on|off (greedy MTP drafts use an int4 copy of the FP8 lm_head; verification stays exact)
+//!   --draft-q4 on|off (default on: greedy MTP drafts use an int4 copy of the FP8 lm_head; verification exact)
 //!   --draft-vocab BASE,CAP (greedy drafts score ids < BASE plus context tokens, at most CAP ids)
 //!   --concurrency 1,2,4,8 (round 3: multi-sequence decode benchmark per batch size, --max-new steps each;
 //!   --bench-ctx N = N-token context per sequence (default short chat prompts); --batch-check = compare every
@@ -70,7 +70,6 @@ struct Run {
     load_prefix: Option<String>,
     spec_m6: bool,
     draft_rows: usize,
-    draft_q4: bool,
     draft_vocab: Option<(usize, usize)>,
     /// round 3: multi-sequence decode benchmark, one entry per batch size to run (e.g. 1,2,4,8)
     concurrency: Vec<usize>,
@@ -104,7 +103,13 @@ fn parse_engine_flag(o: &mut EngineOptions, a: &str, it: &mut dyn Iterator<Item 
         "--ngram" => o.ngram = parse_kind(&v(a)?, &[("mmap", NgramKind::Mmap), ("nvme", NgramKind::Nvme)])?,
         "--store" => o.store = parse_kind(&v(a)?, &[("pinned", StoreKind::Pinned), ("checkpoint", StoreKind::Checkpoint)])?,
         "--mtp" => o.mtp = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
-        "--vram-cache-gb" => o.vram_cache_gb = v(a)?.parse()?,
+        "--vram-cache-gb" => {
+            o.vram_cache_gb = v(a)?.parse()?;
+            o.cache_auto = false;
+        }
+        "--vram-target-gb" => o.vram_target_gb = v(a)?.parse()?,
+        "--vram-rest-gb" => o.vram_rest_gb = v(a)?.parse()?,
+        "--draft-q4" => o.draft_q4 = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--predictors" => o.predictors = v(a)?,
         "--cpu-threads" => {
             let s = v(a)?;
@@ -130,11 +135,12 @@ fn parse_engine_flag(o: &mut EngineOptions, a: &str, it: &mut dyn Iterator<Item 
         "--kv-dtype" => o.kv_format = v(a)?.parse()?,
         "--long-concurrency" => {
             // preset for many concurrent long sequences (round 3: 262K x 8 measured 117.8 tok/s aggregate): 4-bit
-            // KV + indexer keys, half-size state ring (spec k <= 1), double hot pool (same VRAM), 300K context
+            // KV + indexer keys, small state ring (3: spec k <= 1), double hot pool (same VRAM), 300K context
             o.kv_format = moe_kv::KvFormat::Tq4;
             o.kv_idx_tq4 = 1;
-            o.state_ring = 2;
+            o.state_ring = 3;
             o.hot_blocks = 12288;
+            o.hot_auto = false;
             o.max_context = o.max_context.max(300_000);
             o.kv_promote_quota = true;
         }
@@ -143,7 +149,10 @@ fn parse_engine_flag(o: &mut EngineOptions, a: &str, it: &mut dyn Iterator<Item 
         "--kv-warm" => o.kv_warm = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--prefill-multi" => o.prefill_multi = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--prefix-shared" => o.prefix_shared = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
-        "--hot-blocks" => o.hot_blocks = v(a)?.parse()?,
+        "--hot-blocks" => {
+            o.hot_blocks = v(a)?.parse()?;
+            o.hot_auto = false;
+        }
         "--state-ring" => o.state_ring = v(a)?.parse()?,
         "--kv-seqs" => o.kv_seqs = v(a)?.parse()?,
         "--batch-mtp" => o.batch_mtp = parse_kind(&v(a)?, &[("off", false), ("on", true)])?,
@@ -185,7 +194,7 @@ fn main() -> Result<()> {
         _ => {}
     }
     let mut o = EngineOptions::default();
-    let mut r = Run { max_new: 64, raw: false, effort: None, spec: 0, temperature: 0.0, prompt: vec![], prompt_file: None, prompt_ids: None, dump: None, force: None, bench_prefill: vec![], repeat: 1, ids: false, fixed_k: false, draft_cost: 0.11, verify_cost: 0.15, images: vec![], long: 0, needle_depth: 0.5, ignore_eos: false, save_prefix: None, load_prefix: None, spec_m6: false, draft_rows: 0, draft_q4: false, draft_vocab: None, concurrency: vec![], bench_ctx: 0, batch_check: false, bench_warmup: 8 };
+    let mut r = Run { max_new: 64, raw: false, effort: None, spec: 0, temperature: 0.0, prompt: vec![], prompt_file: None, prompt_ids: None, dump: None, force: None, bench_prefill: vec![], repeat: 1, ids: false, fixed_k: false, draft_cost: 0.11, verify_cost: 0.15, images: vec![], long: 0, needle_depth: 0.5, ignore_eos: false, save_prefix: None, load_prefix: None, spec_m6: false, draft_rows: 0, draft_vocab: None, concurrency: vec![], bench_ctx: 0, batch_check: false, bench_warmup: 8 };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         if parse_engine_flag(&mut o, &a, &mut it)? {
@@ -211,7 +220,6 @@ fn main() -> Result<()> {
             "--save-prefix" => r.save_prefix = Some(v(&a)?),
             "--spec-impl" => r.spec_m6 = parse_kind(&v(&a)?, &[("fast", false), ("m6", true)])?,
             "--draft-rows" => r.draft_rows = parse_count(&v(&a)?)?,
-            "--draft-q4" => r.draft_q4 = parse_kind(&v(&a)?, &[("on", true), ("off", false)])?,
             "--draft-vocab" => {
                 let s = v(&a)?;
                 let mut it = s.split(',');
@@ -245,8 +253,8 @@ fn main() -> Result<()> {
     if r.spec > 0 && !o.mtp {
         bail!("--spec needs --mtp on");
     }
-    if r.spec >= o.state_ring {
-        bail!("--spec {} needs --state-ring >= {} (rollback depth = ring - 1)", r.spec, r.spec + 1);
+    if r.spec + 2 > o.state_ring {
+        bail!("--spec {} needs --state-ring >= {} (rollback depth = ring - 2)", r.spec, r.spec + 2);
     }
     let tok = QwenTokenizer::from_dir(&o.model_dir)?;
     let text = match &r.prompt_file {
@@ -361,6 +369,33 @@ fn generate_plain(eng: &mut MoeEngine, tok: &QwenTokenizer, ids: &[u32], r: &Run
     let mut printed = 0usize;
     let t2 = Instant::now();
     let mut steps = 0;
+    // teacher-forced multi-row check (round 4): MOE_FORCE_CHUNK=N feeds the forced tokens N at a time (verify-like
+    // forwards); MOE_FORCE_JUNK=J appends J wrong tokens to every chunk and rolls them back (spec rollback path)
+    let fchunk: usize = std::env::var("MOE_FORCE_CHUNK").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let fjunk: usize = std::env::var("MOE_FORCE_JUNK").ok().and_then(|x| x.parse().ok()).unwrap_or(0);
+    if let (Some(f), true) = (forced, fchunk > 1 || fjunk > 0) {
+        generated.push(next);
+        let n = f.len().min(r.max_new);
+        let mut i = 0;
+        while i + 1 < n {
+            let c = fchunk.max(1).min(n - 1 - i);
+            let mut inp: Vec<u32> = f[i..i + c].to_vec();
+            inp.extend(std::iter::repeat_n(13u32, fjunk));
+            let n0 = eng.seq_len(seq);
+            let (am, _) = eng.forward_argmax(seq, &inp)?;
+            if fjunk > 0 {
+                eng.truncate(seq, n0 + c)?;
+            }
+            generated.extend_from_slice(&am[..c]);
+            steps += c;
+            i += c;
+        }
+        let dt = t2.elapsed().as_secs_f64();
+        eprintln!("[moe] forced chunks of {fchunk} (+{fjunk} junk rolled back): {steps} rows in {dt:.2}s");
+        eprintln!("[moe] ids: {generated:?}");
+        eng.free_seq(seq);
+        return Ok(());
+    }
     for i in 0..r.max_new {
         generated.push(next);
         if stops.contains(&next) && forced.is_none() {
@@ -464,7 +499,6 @@ fn generate_spec(eng: &mut MoeEngine, tok: &QwenTokenizer, ids: &[u32], r: &Run,
 
 fn generate_greedy_spec(eng: &mut MoeEngine, tok: &QwenTokenizer, ids: &[u32], r: &Run, stops: &[u32], print: bool) -> Result<()> {
     eng.model.set_draft_rows(r.draft_rows);
-    eng.model.set_draft_q4(r.draft_q4)?;
     if let Some((b, c)) = r.draft_vocab {
         eng.model.set_draft_vocab(b, c)?;
     }

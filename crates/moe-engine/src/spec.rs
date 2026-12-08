@@ -90,7 +90,8 @@ impl GreedySpec {
         let first = crate::engine::argmax(&out.logits);
         let g = Self {
             seq,
-            max_k: max_k.min(3),
+            // rollback depth <= state_ring - 2 (a verify of k+1 rows keeps its last ring-1 states)
+            max_k: max_k.min(3).min(eng.model.options().state_ring.saturating_sub(2)),
             adaptive,
             explore_every: 64,
             pending: first,

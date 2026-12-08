@@ -1441,6 +1441,11 @@ impl Qwen4Model {
     pub fn graph_info(&self) -> (usize, bool) {
         (self.e.graphs.len(), self.e.graphs_broken)
     }
+    /// Release the MoE layer's transient VRAM (`MoeLayer::trim`, e.g. the prefill staging pool) before decode.
+    pub fn trim_moe(&mut self) -> Result<usize> {
+        self.e.moe.trim()
+    }
+
     pub fn options(&self) -> &ModelOptions {
         &self.e.opts
     }
@@ -1892,7 +1897,9 @@ impl Qwen4Model {
         st.prev_valid = true;
         st.hist_start = l0;
         st.hist_n = t;
-        st.valid_min = if t < ring { st.valid_min.max((l0 + t).saturating_sub(ring - 1)) } else { l0 + t - keep };
+        // a forward of t >= ring rows writes the states of lengths l0+t-keep+1 ..= l0+t only (keep = ring-1); the slot of
+        // length l0+t-keep holds a stale state (round 4 fix: was l0+t-keep, a 3-row rollback after T=4 used it)
+        st.valid_min = if t < ring { st.valid_min.max((l0 + t).saturating_sub(ring - 1)) } else { l0 + t - keep + 1 };
         Ok(())
     }
 }
@@ -2104,7 +2111,7 @@ impl Qwen4Model {
                 st.hist_start = l0;
                 st.hist_n = n;
                 let keep = n.min(ring - 1);
-                st.valid_min = if n < ring { st.valid_min.max((l0 + n).saturating_sub(ring - 1)) } else { l0 + n - keep };
+                st.valid_min = if n < ring { st.valid_min.max((l0 + n).saturating_sub(ring - 1)) } else { l0 + n - keep + 1 };
             }
             self.e.stream.synchronize()?;
             self.e.moe.device_flush()?;

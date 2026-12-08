@@ -445,6 +445,37 @@ fn tiny_export_import_seq_continues_identically() {
     assert!(m.truncate(b, n - 1).is_err());
 }
 
+/// Round 4 regression: a forward of T >= state_ring rows keeps only the states of its last ring-1 lengths. With
+/// ring 4 a 3-row rollback after a 4-row verify must be refused (it used to restore a stale DeltaNet/conv state);
+/// with ring 5 it must continue exactly like the clean sequence.
+#[test]
+fn tiny_rollback_after_wide_verify() {
+    let dir = need_tiny!();
+    let g = golden(&dir);
+    let n = g.prompt.len() - 5;
+    let junk = [g.prompt[3], g.prompt[1], g.prompt[2]];
+    for ring in [4usize, 5] {
+        let mut m = load(&dir, ModelOptions { chunk: 8, state_ring: ring, ..ModelOptions::exact() });
+        let clean = m.new_seq().unwrap();
+        m.forward(clean, &g.prompt[..n + 1], false).unwrap();
+        let want = m.forward(clean, &g.prompt[n + 1..n + 2], false).unwrap().logits;
+        let s = m.new_seq().unwrap();
+        m.forward(s, &g.prompt[..n], false).unwrap();
+        let mut v = vec![g.prompt[n]];
+        v.extend_from_slice(&junk);
+        m.forward(s, &v, true).unwrap();
+        let r = m.truncate(s, n + 1);
+        if ring == 4 {
+            assert!(r.is_err(), "ring 4: a 3-row rollback after a 4-row forward must be refused");
+            continue;
+        }
+        r.unwrap();
+        let got = m.forward(s, &g.prompt[n + 1..n + 2], false).unwrap().logits;
+        println!("ring {ring}: rollback 3 after verify(4): rel err {:.3e}", rel_err(&got, &want));
+        assert!(rel_err(&got, &want) < 1e-5, "ring {ring}: state after a 3-row rollback differs");
+    }
+}
+
 /// A state exported with state_ring 4 imports into a model with state_ring 2 (round 3: long prefixes saved once,
 /// loaded with the smaller ring for many concurrent sequences) and continues bit-identically.
 #[test]

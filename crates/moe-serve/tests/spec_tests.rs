@@ -228,7 +228,8 @@ fn adaptive_k_tracks_acceptance() {
         if expect_hi {
             assert_eq!(k, 3);
         } else {
-            assert_eq!(k, 1);
+            // measured-cost mode (round 4) may also pick a plain step (k = 0) for useless drafts
+            assert!(k <= 1, "k={k}");
         }
         g.finish(&mut lm);
     }
