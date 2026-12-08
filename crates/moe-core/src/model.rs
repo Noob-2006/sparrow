@@ -504,6 +504,10 @@ struct Engine {
     draft_rows: usize,
     /// pruned draft head with context tokens (`set_draft_vocab`): token ids scored by greedy drafts
     draft: Option<DraftVocab>,
+    /// int4 copy of the FP8 lm_head (q nibbles, fp16 scales) used only by greedy MTP drafts (`set_draft_q4`)
+    draft_q4: Option<(DeviceBuffer, DeviceBuffer)>,
+    /// inside `mtp_draft_argmax`
+    drafting: bool,
     /// round 3 multi-sequence decode: sequences of the current batched step (empty = single-sequence pass)
     brows: Vec<BRow>,
     /// device BatchSeq descriptors of the current batched step + pinned staging
@@ -1219,6 +1223,18 @@ impl Engine {
         let h = self.d.h;
         let s = &self.stream;
         let mut r = rows.start;
+        if self.argmax_mode && self.drafting && self.draft_q4.is_some() {
+            // int4 draft head: approximate argmax over the full vocabulary (verification stays exact FP8)
+            let (q, sc) = self.draft_q4.as_ref().unwrap();
+            for rr in rows.clone() {
+                gpu::gemv_q4(q.ptr(), sc.ptr(), v, h, self.ws.mixed.ptr().offset(rr * h * 2), self.ws.logits.ptr(), s)?;
+                gpu::argmax_rows(self.ws.logits.ptr(), v, v, 1, self.pin_argmax.as_ptr() as *mut i32, s)?;
+                s.synchronize()?;
+                let i = unsafe { *(self.pin_argmax.as_ptr() as *const i32) } as u32;
+                self.argmax_out.push(i);
+            }
+            return Ok(());
+        }
         if self.argmax_mode && vrows > 0 && self.draft.is_some() && w.lm_head.is_fp8() {
             // pruned draft head: gathered rows, argmax over the subset, mapped back to token ids
             let dv = self.draft.as_mut().unwrap();
@@ -1413,7 +1429,7 @@ impl Qwen4Model {
         }
         Ok(Self {
             w,
-            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
+            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, draft_q4: None, drafting: false, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
             seqs: HashMap::new(),
             next_seq: 1,
         })
@@ -1490,12 +1506,36 @@ impl Qwen4Model {
     /// `set_draft_rows` vocabulary rows only): (draft token, multi_hidden for the next step).
     pub fn mtp_draft_argmax(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(u32, Hidden)> {
         self.e.argmax_mode = true;
+        self.e.drafting = true;
         self.e.argmax_out.clear();
         let r = self.mtp_draft_chain(seq, hidden, next_token);
         self.e.argmax_mode = false;
+        self.e.drafting = false;
         let (_, h) = r?;
         let t = self.e.argmax_out.first().copied().ok_or_else(|| anyhow!("no draft argmax"))?;
         Ok((t, h))
+    }
+
+    /// Greedy MTP drafts use an int4 copy (64-column groups, fp16 scales, ~0.27 GB VRAM) of the FP8 lm_head:
+    /// about half the bytes per draft; drafts may differ slightly (acceptance), verification is unchanged (exact).
+    pub fn set_draft_q4(&mut self, on: bool) -> Result<()> {
+        if !on {
+            self.e.draft_q4 = None;
+            return Ok(());
+        }
+        if self.e.draft_q4.is_some() {
+            return Ok(());
+        }
+        if !self.w.lm_head.is_fp8() || self.e.d.h % 64 != 0 {
+            bail!("int4 draft head needs an FP8 lm_head with hidden % 64 == 0");
+        }
+        let (v, h) = (self.e.d.vocab, self.e.d.h);
+        let q = DeviceBuffer::new(v * h / 2)?;
+        let sc = DeviceBuffer::new(v * (h / 64) * 2)?;
+        gpu::quant_q4_from_fp8(&self.w.lm_head.lin(), q.ptr(), sc.ptr(), &self.e.stream)?;
+        self.e.stream.synchronize()?;
+        self.e.draft_q4 = Some((q, sc));
+        Ok(())
     }
 
     /// Greedy MTP drafts score only the first `rows` lm_head rows (rounded down to 128; 0 = full vocabulary).

@@ -175,6 +175,8 @@ pub type Bf = c_void; // bf16 device pointer element type (opaque)
 unsafe extern "C" {
     pub fn moe_core_linear(w: LinW, x: *const Bf, ldx: i32, y: *mut f32, ldy: i32, t: i32, acc: i32, s: cudaStream_t);
     pub fn moe_core_gemv_rows_fp8(w: LinW, ids: *const i32, n: i32, x: *const Bf, y: *mut f32, s: cudaStream_t) -> i32;
+    pub fn moe_core_quant_q4_from_fp8(w: LinW, q: *mut u8, sc: *mut u16, s: cudaStream_t) -> i32;
+    pub fn moe_core_gemv_q4(q: *const u8, sc: *const u16, rows: i32, cols: i32, x: *const Bf, y: *mut f32, s: cudaStream_t) -> i32;
     pub fn moe_core_linear_mode(
         w: LinW,
         x: *const Bf,

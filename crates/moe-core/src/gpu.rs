@@ -174,6 +174,26 @@ impl Scratch {
 
 // ------------------------------------------------------------------ kernel wrappers
 
+/// Int4 copy (64-column groups, fp16 scales) of an FP8 weight: q [rows, cols/2] bytes, s [rows, cols/64] fp16.
+pub fn quant_q4_from_fp8(w: &LinW, q: DevPtr, sc: DevPtr, s: &Stream) -> Result<()> {
+    let rc = unsafe { ffi::moe_core_quant_q4_from_fp8(*w, p(q), p(sc), s.raw()) };
+    if rc != 0 {
+        bail!("quant_q4_from_fp8 needs an FP8 weight with cols % 64 == 0");
+    }
+    last_error("quant_q4_from_fp8")?;
+    Ok(())
+}
+
+/// y[r] = Wq4[r] . x for r < rows (one bf16 row x).
+pub fn gemv_q4(q: DevPtr, sc: DevPtr, rows: usize, cols: usize, x: DevPtr, y: DevPtr, s: &Stream) -> Result<()> {
+    let rc = unsafe { ffi::moe_core_gemv_q4(cp(q), cp(sc), rows as i32, cols as i32, cp(x), p(y), s.raw()) };
+    if rc != 0 {
+        bail!("gemv_q4 needs cols % 64 == 0");
+    }
+    last_error("gemv_q4")?;
+    Ok(())
+}
+
 pub fn linear(w: &LinW, x: DevPtr, ldx: usize, y: DevPtr, ldy: usize, t: usize, acc: bool, s: &Stream) -> Result<()> {
     unsafe { ffi::moe_core_linear(*w, cp(x), ldx as i32, p(y), ldy as i32, t as i32, acc as i32, s.raw()) };
     last_error("linear")?;

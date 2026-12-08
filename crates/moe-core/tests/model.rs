@@ -529,6 +529,39 @@ fn tiny_draft_vocab_gather() {
     println!("draft vocab: full {full} gathered {gat} pruned {d}");
 }
 
+/// Round 4: int4 draft head. Drafts come from an int4 copy of the FP8 lm_head: the draft is a near-top token of the
+/// exact draft logits, and verification (`forward_argmax`) is unchanged.
+#[test]
+fn tiny_draft_q4_head() {
+    let dir = need_tiny!();
+    let g = golden(&dir);
+    let n = g.prompt.len() - 4;
+    let mut a = load(&dir, ModelOptions { chunk: 8, ..Default::default() });
+    let v = a.config().vocab_size;
+    let h = a.config().hidden_size;
+    if h % 64 != 0 {
+        println!("hidden {h} not a multiple of 64: skipped");
+        return;
+    }
+    let sa = a.new_seq().unwrap();
+    let oa = a.forward(sa, &g.prompt[..n], false).unwrap();
+    let (exact, _) = a.mtp_draft_chain(sa, &oa.last_hidden, g.prompt[n]).unwrap();
+    a.set_draft_q4(true).unwrap();
+    let (d, _) = a.mtp_draft_argmax(sa, &oa.last_hidden, g.prompt[n]).unwrap();
+    // verification with and without the int4 draft head
+    let toks = &g.prompt[n..n + 4];
+    let (v1, _) = a.forward_argmax(sa, toks).unwrap();
+    a.set_draft_q4(false).unwrap();
+    let sb = a.new_seq().unwrap();
+    a.forward(sb, &g.prompt[..n], false).unwrap();
+    let (v0, _) = a.forward_argmax(sb, toks).unwrap();
+    let mut sorted: Vec<f32> = exact[..v].to_vec();
+    sorted.sort_by(|x, y| y.partial_cmp(x).unwrap());
+    assert!(exact[d as usize] >= sorted[4.min(v - 1)], "q4 draft {d} is not among the top-5 exact draft logits");
+    assert_eq!(v0, v1, "verification changed with the int4 draft head");
+    println!("q4 draft {d} (exact top logit {:.3}, draft logit {:.3})", sorted[0], exact[d as usize]);
+}
+
 /// Round 3: a multi-sequence decode step (`forward_batch`) gives every sequence the same logits as running it
 /// alone: 3 sequences with different prompts / positions, single-token steps, a mixed verify-like step (2/1/3
 /// tokens) with rollback, MTP drafts after batched steps (batched MTP shadow pass), graphs on and off, and the

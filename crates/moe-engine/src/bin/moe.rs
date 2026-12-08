@@ -31,6 +31,7 @@
 //!   --kv-idx-tq4 off|on|scan (TurboQuant 4-bit indexer keys; scan = bf16 keys + tq4 rerank/shadow scan copy)
 //!   --spec-impl fast|m6 (greedy MTP loop with device argmax + measured-cost adaptive k (default), or M6's
 //!   Generation) --draft-rows N (greedy drafts score only the first N vocabulary rows; 0 = all)
+//!   --draft-q4 on|off (greedy MTP drafts use an int4 copy of the FP8 lm_head; verification stays exact)
 //!   --draft-vocab BASE,CAP (greedy drafts score ids < BASE plus context tokens, at most CAP ids)
 //!   --concurrency 1,2,4,8 (round 3: multi-sequence decode benchmark per batch size, --max-new steps each;
 //!   --bench-ctx N = N-token context per sequence (default short chat prompts); --batch-check = compare every
@@ -69,6 +70,7 @@ struct Run {
     load_prefix: Option<String>,
     spec_m6: bool,
     draft_rows: usize,
+    draft_q4: bool,
     draft_vocab: Option<(usize, usize)>,
     /// round 3: multi-sequence decode benchmark, one entry per batch size to run (e.g. 1,2,4,8)
     concurrency: Vec<usize>,
@@ -183,7 +185,7 @@ fn main() -> Result<()> {
         _ => {}
     }
     let mut o = EngineOptions::default();
-    let mut r = Run { max_new: 64, raw: false, effort: None, spec: 0, temperature: 0.0, prompt: vec![], prompt_file: None, prompt_ids: None, dump: None, force: None, bench_prefill: vec![], repeat: 1, ids: false, fixed_k: false, draft_cost: 0.11, verify_cost: 0.15, images: vec![], long: 0, needle_depth: 0.5, ignore_eos: false, save_prefix: None, load_prefix: None, spec_m6: false, draft_rows: 0, draft_vocab: None, concurrency: vec![], bench_ctx: 0, batch_check: false, bench_warmup: 8 };
+    let mut r = Run { max_new: 64, raw: false, effort: None, spec: 0, temperature: 0.0, prompt: vec![], prompt_file: None, prompt_ids: None, dump: None, force: None, bench_prefill: vec![], repeat: 1, ids: false, fixed_k: false, draft_cost: 0.11, verify_cost: 0.15, images: vec![], long: 0, needle_depth: 0.5, ignore_eos: false, save_prefix: None, load_prefix: None, spec_m6: false, draft_rows: 0, draft_q4: false, draft_vocab: None, concurrency: vec![], bench_ctx: 0, batch_check: false, bench_warmup: 8 };
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         if parse_engine_flag(&mut o, &a, &mut it)? {
@@ -209,6 +211,7 @@ fn main() -> Result<()> {
             "--save-prefix" => r.save_prefix = Some(v(&a)?),
             "--spec-impl" => r.spec_m6 = parse_kind(&v(&a)?, &[("fast", false), ("m6", true)])?,
             "--draft-rows" => r.draft_rows = parse_count(&v(&a)?)?,
+            "--draft-q4" => r.draft_q4 = parse_kind(&v(&a)?, &[("on", true), ("off", false)])?,
             "--draft-vocab" => {
                 let s = v(&a)?;
                 let mut it = s.split(',');
@@ -461,6 +464,7 @@ fn generate_spec(eng: &mut MoeEngine, tok: &QwenTokenizer, ids: &[u32], r: &Run,
 
 fn generate_greedy_spec(eng: &mut MoeEngine, tok: &QwenTokenizer, ids: &[u32], r: &Run, stops: &[u32], print: bool) -> Result<()> {
     eng.model.set_draft_rows(r.draft_rows);
+    eng.model.set_draft_q4(r.draft_q4)?;
     if let Some((b, c)) = r.draft_vocab {
         eng.model.set_draft_vocab(b, c)?;
     }

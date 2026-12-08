@@ -313,3 +313,77 @@ MC_EXPORT int moe_core_gemv_rows_fp8(LinW w, const int* ids, int n, const bf16* 
     gemv_rows_fp8_kernel<<<cdiv(n, 8), 256, 0, s>>>(w, ids, n, x, y);
     return 0;
 }
+
+// ---------------------------------------------------------------- int4 draft head (MTP drafts only)
+// Q4 layout: row-major nibbles (byte j of a row = elements 2j (low) and 2j+1 (high), stored q+8), one fp16
+// scale per 64-column group: w ~= (q) * s. Built from an FP8 weight (block-128 scales) on the device.
+__global__ void quant_q4_from_fp8_kernel(LinW W, uint8_t* __restrict__ q, __half* __restrict__ sc) {
+    const int ng = W.cols >> 6;
+    const size_t g = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= (size_t)W.rows * ng) return;
+    const int row = (int)(g / ng), gi = (int)(g % ng);
+    const int col0 = gi << 6;
+    const int nbc = (W.cols + 127) >> 7;
+    const float bs = W.s[(size_t)(row >> 7) * nbc + (col0 >> 7)];
+    const uint8_t* src = (const uint8_t*)W.w + (size_t)row * W.cols + col0;
+    float v[64];
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 64; ++i) { v[i] = fp8_to_f32(src[i]) * bs; amax = fmaxf(amax, fabsf(v[i])); }
+    const float s = amax > 0.f ? amax / 7.f : 1.f;
+    const float inv = 1.f / s;
+    uint8_t* dst = q + (size_t)row * (W.cols >> 1) + (col0 >> 1);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int a = max(-8, min(7, __float2int_rn(v[2 * i] * inv))) + 8;
+        int b = max(-8, min(7, __float2int_rn(v[2 * i + 1] * inv))) + 8;
+        dst[i] = (uint8_t)(a | (b << 4));
+    }
+    sc[g] = __float2half(s);
+}
+MC_EXPORT int moe_core_quant_q4_from_fp8(LinW w, uint8_t* q, __half* s, cudaStream_t st) {
+    if (w.fmt != FMT_FP8 || (w.cols & 63)) return -1;
+    const size_t n = (size_t)w.rows * (w.cols >> 6);
+    quant_q4_from_fp8_kernel<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(w, q, s);
+    return 0;
+}
+
+// y[r] = Wq4[r] . x for r < rows (one bf16 row x). Warp per row, 16 bytes (32 weights) per lane step.
+__global__ void __launch_bounds__(256) gemv_q4_kernel(const uint8_t* __restrict__ q, const __half* __restrict__ sc,
+                                                      int rows, int cols, const bf16* __restrict__ x,
+                                                      float* __restrict__ y) {
+    const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const uint4* wrow = reinterpret_cast<const uint4*>(q + (size_t)row * (cols >> 1));
+    const __half* srow = sc + (size_t)row * (cols >> 6);
+    const int nch = cols >> 5;
+    float acc = 0.f;
+#pragma unroll 2
+    for (int c = lane; c < nch; c += 32) {
+        const uint4 wv = __ldg(wrow + c);
+        const int col0 = c << 5;
+        const float s = __half2float(__ldg(srow + (col0 >> 6)));
+        const uint4* xp = reinterpret_cast<const uint4*>(x + col0);
+        const uint32_t wr[4] = {wv.x, wv.y, wv.z, wv.w};
+        float p = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint4 xv = __ldg(xp + k);
+            const bf16* xs = reinterpret_cast<const bf16*>(&xv);
+            const uint32_t w = wr[k];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) p = fmaf((float)((int)((w >> (4 * i)) & 15) - 8), bf2f(xs[i]), p);
+        }
+        acc = fmaf(p, s, acc);
+    }
+    const float v = warp_sum(acc);
+    if (lane == 0) y[row] = v;
+}
+MC_EXPORT int moe_core_gemv_q4(const uint8_t* q, const __half* s, int rows, int cols, const bf16* x, float* y,
+                               cudaStream_t st) {
+    if (rows <= 0) return 0;
+    if (cols & 63) return -1;
+    gemv_q4_kernel<<<cdiv(rows, 8), 256, 0, st>>>(q, s, rows, cols, x, y);
+    return 0;
+}
