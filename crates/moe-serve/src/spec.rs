@@ -64,6 +64,19 @@ pub trait SpecLm: CausalLm {
         }
         Ok(out)
     }
+    /// Round 3b: most prompt tokens one `forward_prefill_multi` call takes (sum over its items); 0 = the model has
+    /// no multi-sequence prefill (the scheduler then prefills one request at a time with `forward`).
+    fn max_prefill_rows(&self) -> usize {
+        0
+    }
+    /// Round 3b: prefill several sequences in one pass (item = sequence + prompt tokens to append; distinct
+    /// sequences). Returns per item the `ForwardOut` of its last row (`n_out` = 1); unlike `forward`, each
+    /// `last_hidden` is a per-sequence buffer valid until that sequence's next forward. Only called when
+    /// `max_prefill_rows() > 0`.
+    fn forward_prefill_multi(&mut self, items: &[(SeqId, &[u32])]) -> Result<Vec<ForwardOut>> {
+        let _ = items;
+        bail!("this model has no multi-sequence prefill")
+    }
     /// Round 3: the MTP input hidden state of `seq`'s last position, valid until the sequence's next forward
     /// (a per-sequence buffer, unlike `ForwardOut::last_hidden`, which the next forward of ANY sequence may
     /// overwrite). None = not supported (the decoder then refreshes it with a plain step before drafting).

@@ -354,9 +354,12 @@ impl SplitAttention {
         Ok(())
     }
     /// Load files written by `persist_pair` as two outer sequences: (main KV loaded, MTP KV loaded).
-    pub fn load_pair(&mut self, base: &std::path::Path) -> Result<(SeqId, Option<SeqId>)> {
+    /// `shared`: the complete prefix blocks are held in RAM once for every sequence loaded from these files
+    /// (`SparseAttention::load_prefix_shared`).
+    pub fn load_pair(&mut self, base: &std::path::Path, shared: bool) -> Result<(SeqId, Option<SeqId>)> {
         let AttnImpl::Sparse(s) = &mut self.main else { anyhow::bail!("load needs sparse attention") };
-        let m = s.load_prefix(&base.with_extension("main.kv"))?;
+        let mp = base.with_extension("main.kv");
+        let m = if shared { s.load_prefix_shared(&mp)? } else { s.load_prefix(&mp)? };
         let a = self.next;
         self.next += 1;
         let q0 = match &mut self.mtp {
@@ -367,7 +370,13 @@ impl SplitAttention {
         let b = match &mut self.mtp {
             Some(AttnImpl::Sparse(mt)) => {
                 let p = base.with_extension("mtp.kv");
-                let q = if p.exists() { mt.load_prefix(&p)? } else { mt.create_seq()? };
+                let q = if !p.exists() {
+                    mt.create_seq()?
+                } else if shared {
+                    mt.load_prefix_shared(&p)?
+                } else {
+                    mt.load_prefix(&p)?
+                };
                 let m0 = self.main.a().create_seq()?;
                 let b = self.next;
                 self.next += 1;

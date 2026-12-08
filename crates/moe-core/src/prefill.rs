@@ -12,6 +12,14 @@
 use super::*;
 use crate::gpu::Q8;
 
+/// One sequence of a prefill pass: rows base..base+n of the pass, positions l0.., sub-chunks relative to base.
+struct PfSeg<'a> {
+    st: &'a SeqState,
+    l0: usize,
+    base: usize,
+    subs: Vec<(usize, usize)>,
+}
+
 pub(super) struct PfBufs {
     cap: usize,
     x: DeviceBuffer,
@@ -201,46 +209,52 @@ impl Engine {
         Ok(())
     }
 
-    /// One decoder layer over the pass rows X[0..n) (sub-chunks `subs`), MoE batched over all n rows.
-    fn pf_layer(&mut self, lw: &LayerW, l: usize, st: &SeqState, l0: usize, n: usize, subs: &[(usize, usize)], rope_on: bool) -> Result<()> {
+    /// One decoder layer over the pass rows X[0..n): every segment (one sequence, rows base..base+len, sub-chunks
+    /// `subs` relative to base) runs its PLE / hyper-connections / mixer per sub-chunk on its own state; the routed
+    /// experts run once over all n rows of all segments.
+    fn pf_layer(&mut self, lw: &LayerW, l: usize, segs: &[PfSeg<'_>], n: usize, rope_on: bool) -> Result<()> {
         let ring = self.opts.state_ring;
         let (h, hs, ns, k) = (self.d.h, self.d.hs, self.d.ns, self.d.k);
-        let nsub = subs.len();
-        let keep_of = |i: usize, t: usize| if i + 1 == nsub { t.min(ring - 1) } else { 1 };
         let (xp, mix, rawp, blk, ids) = {
             let p = self.pf();
             (p.x.ptr(), p.mix.ptr(), p.raw.ptr(), p.blk.ptr(), p.ids.ptr())
         };
         let cap = self.pf().cap;
-        if let Some(p) = &lw.ple {
-            let pi = self.ple_index[l].ok_or_else(|| anyhow!("ple index"))?;
-            for (i, &(o, t)) in subs.iter().enumerate() {
-                self.ple(p, pi, st, xp.offset(o * hs * 4), t, l0 + o, keep_of(i, t))?;
-            }
-        }
-        for (i, &(o, t)) in subs.iter().enumerate() {
-            let xs = xp.offset(o * hs * 4);
-            let pos = l0 + o;
-            self.pf_hc_pre(&lw.attn_hc, xs, t, self.ws.mixed.ptr(), h, self.ws.raw.ptr())?;
-            match &lw.mixer {
-                Mixer::Linear(dw) => {
-                    let li = self.lin_index[l].ok_or_else(|| anyhow!("lin index"))?;
-                    self.pf_deltanet(dw, li, st, t, pos, keep_of(i, t))?;
+        for sg in segs {
+            let (st, l0, subs) = (sg.st, sg.l0, &sg.subs);
+            let nsub = subs.len();
+            let keep_of = |i: usize, t: usize| if i + 1 == nsub { t.min(ring - 1) } else { 1 };
+            if let Some(p) = &lw.ple {
+                let pi = self.ple_index[l].ok_or_else(|| anyhow!("ple index"))?;
+                for (i, &(o, t)) in subs.iter().enumerate() {
+                    self.ple(p, pi, st, xp.offset((sg.base + o) * hs * 4), t, l0 + o, keep_of(i, t))?;
                 }
-                Mixer::Full => {
-                    let hid = Hidden { ptr: self.ws.mixed.ptr(), n_tokens: t, dim: h };
-                    if rope_on {
-                        self.attn.forward_mrope(st.attn_seq, l, &hid, pos, &self.rope[o..o + t], self.ws.blk_b.ptr(), &self.stream)?;
-                    } else {
-                        self.attn.forward(st.attn_seq, l, &hid, pos, self.ws.blk_b.ptr(), &self.stream)?;
+            }
+            for (i, &(o, t)) in subs.iter().enumerate() {
+                let r = sg.base + o; // row in the pass
+                let xs = xp.offset(r * hs * 4);
+                let pos = l0 + o;
+                self.pf_hc_pre(&lw.attn_hc, xs, t, self.ws.mixed.ptr(), h, self.ws.raw.ptr())?;
+                match &lw.mixer {
+                    Mixer::Linear(dw) => {
+                        let li = self.lin_index[l].ok_or_else(|| anyhow!("lin index"))?;
+                        self.pf_deltanet(dw, li, st, t, pos, keep_of(i, t))?;
+                    }
+                    Mixer::Full => {
+                        let hid = Hidden { ptr: self.ws.mixed.ptr(), n_tokens: t, dim: h };
+                        if rope_on {
+                            self.attn.forward_mrope(st.attn_seq, l, &hid, pos, &self.rope[o..o + t], self.ws.blk_b.ptr(), &self.stream)?;
+                        } else {
+                            self.attn.forward(st.attn_seq, l, &hid, pos, self.ws.blk_b.ptr(), &self.stream)?;
+                        }
                     }
                 }
+                gpu::hc_inject(xs, None, Some(self.ws.blk_b.ptr()), h, self.ws.raw.ptr(), ns, h, ns, t, &self.stream)?;
+                self.pf_hc_pre(&lw.mlp_hc, xs, t, mix.offset(r * h * 2), h, rawp.offset(r * ns * 4))?;
+                let (d, s, ws) = (&self.d, &self.stream, &self.ws);
+                gpu::linear(&lw.moe.router.lin(), mix.offset(r * h * 2), h, ws.rlogits.ptr(), d.e, t, false, s)?;
+                gpu::router_topk(ws.rlogits.ptr(), d.e, t, d.e, k, true, self.opts.router_bf16, ids.offset(r * k * 4), ids.offset((cap + r) * k * 4), s)?;
             }
-            gpu::hc_inject(xs, None, Some(self.ws.blk_b.ptr()), h, self.ws.raw.ptr(), ns, h, ns, t, &self.stream)?;
-            self.pf_hc_pre(&lw.mlp_hc, xs, t, mix.offset(o * h * 2), h, rawp.offset(o * ns * 4))?;
-            let (d, s, ws) = (&self.d, &self.stream, &self.ws);
-            gpu::linear(&lw.moe.router.lin(), mix.offset(o * h * 2), h, ws.rlogits.ptr(), d.e, t, false, s)?;
-            gpu::router_topk(ws.rlogits.ptr(), d.e, t, d.e, k, true, self.opts.router_bf16, ids.offset(o * k * 4), ids.offset((cap + o) * k * 4), s)?;
         }
         // routing -> host (one sync per layer)
         let kb = n * k * 4;
@@ -256,7 +270,7 @@ impl Engine {
         };
         let hid = Hidden { ptr: mix, n_tokens: n, dim: h };
         self.moe.forward(l, &hid, &routing, blk, &self.stream)?;
-        for &(o, t) in subs {
+        for (o, t) in segs.iter().flat_map(|sg| sg.subs.iter().map(move |&(o, t)| (sg.base + o, t))) {
             self.pf_shared(&lw.moe, mix.offset(o * h * 2), t)?;
             let (s, ws) = (&self.stream, &self.ws);
             gpu::moe_combine(blk.offset(o * h * 4), ws.sh_o.ptr(), h, ws.sg.ptr(), 1, h, t, s)?;
@@ -277,14 +291,7 @@ impl Qwen4Model {
         let ring = self.e.opts.state_ring;
         let sub = self.e.opts.chunk;
         let subs = split(n, sub, ring - 1);
-        let keep_last = subs.last().unwrap().1.min(ring - 1);
-        {
-            let e = &mut self.e;
-            if e.pf.as_ref().is_none_or(|p| p.cap < n) {
-                e.pf = None;
-                e.pf = Some(PfBufs::new(&e.d, n.max(e.opts.prefill_chunk.min(n.next_power_of_two())), sub)?);
-            }
-        }
+        self.pf_reserve(n)?;
         let st = self.seqs.get(&id).unwrap();
         let e = &mut self.e;
         let w = &self.w;
@@ -309,14 +316,38 @@ impl Qwen4Model {
             }
             gpu::embed_streams(e.ws.emb.ptr(), h, e.d.ns, t, xp.offset(o * hs * 4), &e.stream)?;
         }
+        let segs = [PfSeg { st, l0, base: 0, subs }];
         let nl = e.cfg.num_hidden_layers;
         for l in 0..nl {
-            e.pf_layer(&w.layers[l], l, st, l0, n, &subs, rope_on).with_context(|| format!("prefill layer {l}"))?;
+            e.pf_layer(&w.layers[l], l, &segs, n, rope_on).with_context(|| format!("prefill layer {l}"))?;
         }
+        self.pf_finish(id, l0, n, 0, last.then_some(logits), &pos)
+    }
+
+    fn pf_reserve(&mut self, n: usize) -> Result<()> {
+        let e = &mut self.e;
+        if e.pf.as_ref().is_none_or(|p| p.cap < n) {
+            e.pf = None;
+            e.pf = Some(PfBufs::new(&e.d, n.max(e.opts.prefill_chunk.min(n.next_power_of_two())), e.opts.chunk)?);
+        }
+        Ok(())
+    }
+
+    /// After the layers of a pass: hidden history, last-row logits, MTP shadow pass and bookkeeping of the sequence
+    /// whose rows are base..base+n of the pass (positions l0..l0+n, rotary positions `pos`).
+    fn pf_finish(&mut self, id: SeqId, l0: usize, n: usize, base: usize, logits: Option<&mut Vec<f32>>, pos: &[[i64; 3]]) -> Result<()> {
+        let ring = self.e.opts.state_ring;
+        let sub = self.e.opts.chunk;
+        let keep_last = split(n, sub, ring - 1).last().unwrap().1.min(ring - 1);
+        let st = self.seqs.get(&id).unwrap();
+        let e = &mut self.e;
+        let w = &self.w;
+        let hs = e.d.hs;
+        let xp = e.pf().x.ptr().offset(base * hs * 4);
         // hidden-stream history (last rows) for MTP / last_hidden / rollback
         let hn = n.min(sub);
         gpu::f32_to_bf16(xp.offset((n - hn) * hs * 4), hs, hs, hn, st.hist.ptr(), hs, &e.stream)?;
-        if last {
+        if let Some(logits) = logits {
             e.xn_ready = false;
             e.hc_pre(&w.mixer, xp.offset((n - 1) * hs * 4), 1)?;
             e.logits(w, 0..1, logits)?;
@@ -361,5 +392,106 @@ impl Qwen4Model {
         st.hist_n = hn;
         st.valid_min = l0 + n - keep_last;
         Ok(())
+    }
+
+    /// Round 3b: one prefill pass over several sequences (text only). Item i appends `tokens` to its sequence
+    /// (each already started; distinct sequences; total rows <= `max_prefill_rows`). Every layer runs the
+    /// per-sequence work (PLE, hyper-connections, DeltaNet, attention over the sequence's own KV) per item and the
+    /// routed experts ONCE over the rows of all items, so each expert is read / streamed over PCIe once for the
+    /// whole group instead of once per prompt. Returns the logits of the last row of every item; afterwards each
+    /// sequence is in the state a single-sequence `forward` of the same tokens leaves (`seq_hidden` = its last
+    /// hidden streams). On error every sequence is rolled back to its previous length.
+    pub fn forward_prefill_multi(&mut self, items: &[BatchItem<'_>]) -> Result<Vec<Vec<f32>>> {
+        let total: usize = items.iter().map(|i| i.tokens.len()).sum();
+        if items.is_empty() || total == 0 {
+            bail!("forward_prefill_multi with no tokens");
+        }
+        if total > self.max_prefill_rows() {
+            bail!("forward_prefill_multi: {total} rows > {}", self.max_prefill_rows());
+        }
+        for (i, it) in items.iter().enumerate() {
+            if it.tokens.is_empty() {
+                bail!("forward_prefill_multi: item {i} has no tokens");
+            }
+            if items[..i].iter().any(|o| o.seq == it.seq) {
+                bail!("forward_prefill_multi: sequence {} appears twice", it.seq);
+            }
+            let st = self.seqs.get(&it.seq).ok_or_else(|| anyhow!("unknown seq {}", it.seq))?;
+            if st.rope_delta != 0 {
+                bail!("forward_prefill_multi: sequence {} has a rope delta (multimodal); use forward", it.seq);
+            }
+        }
+        let starts: Vec<usize> = items
+            .iter()
+            .map(|it| {
+                let st = self.seqs.get_mut(&it.seq).unwrap();
+                let l0 = st.tokens.len();
+                st.tokens.extend_from_slice(it.tokens);
+                l0
+            })
+            .collect();
+        for it in items {
+            self.e.note_draft_tokens(it.tokens);
+        }
+        let res: Result<Vec<Vec<f32>>> = (|| {
+            self.pf_reserve(total)?;
+            let ring = self.e.opts.state_ring;
+            let sub = self.e.opts.chunk;
+            let mut segs = Vec::with_capacity(items.len());
+            let mut base = 0;
+            for (it, &l0) in items.iter().zip(&starts) {
+                let n = it.tokens.len();
+                segs.push(PfSeg { st: &self.seqs[&it.seq], l0, base, subs: split(n, sub, ring - 1) });
+                base += n;
+            }
+            let e = &mut self.e;
+            let w = &self.w;
+            let (h, hs) = (e.d.h, e.d.hs);
+            e.dl_on = false;
+            e.xn_ready = false;
+            e.rope.clear();
+            let xp = e.pf().x.ptr();
+            for (sg, it) in segs.iter().zip(items) {
+                for &(o, t) in &sg.subs {
+                    e.embed(w, &it.tokens[o..o + t], 0)?;
+                    gpu::embed_streams(e.ws.emb.ptr(), h, e.d.ns, t, xp.offset((sg.base + o) * hs * 4), &e.stream)?;
+                }
+            }
+            let nl = e.cfg.num_hidden_layers;
+            for l in 0..nl {
+                e.pf_layer(&w.layers[l], l, &segs, total, false).with_context(|| format!("prefill layer {l} ({} sequences)", items.len()))?;
+            }
+            let bases: Vec<usize> = segs.iter().map(|s| s.base).collect();
+            drop(segs);
+            let mut out = Vec::with_capacity(items.len());
+            for ((it, &l0), &b) in items.iter().zip(&starts).zip(&bases) {
+                let n = it.tokens.len();
+                let pos: Vec<[i64; 3]> = (0..n).map(|i| [(l0 + i) as i64; 3]).collect();
+                let mut lg = Vec::new();
+                self.pf_finish(it.seq, l0, n, b, Some(&mut lg), &pos)?;
+                out.push(lg);
+            }
+            Ok(out)
+        })();
+        let r = match res {
+            Ok(o) => self.e.stream.synchronize().map(|_| o).map_err(anyhow::Error::from),
+            Err(err) => Err(err),
+        };
+        let _ = self.e.moe.device_flush();
+        if r.is_err() {
+            let _ = self.e.stream.synchronize();
+            for (it, &l0) in items.iter().zip(&starts) {
+                if let Some(st) = self.seqs.get_mut(&it.seq) {
+                    st.tokens.truncate(l0);
+                    self.e.attn.truncate(st.attn_seq, l0).ok();
+                }
+            }
+        }
+        r
+    }
+
+    /// Most rows `forward_prefill_multi` takes in one pass (the prefill pass size).
+    pub fn max_prefill_rows(&self) -> usize {
+        self.e.opts.prefill_chunk.max(self.e.opts.chunk)
     }
 }

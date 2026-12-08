@@ -176,6 +176,91 @@ fn prefix_persist_load_impl() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// Round 3b: sequences loaded with `load_prefix_shared` borrow one pinned RAM copy of the prefix and decode
+/// exactly like the sequence the prefix was persisted from; freeing one, cache pressure from another sequence and
+/// truncating into the prefix leave the others intact.
+fn prefix_shared_impl() {
+    let dir = fast_dir("pshared");
+    let _c = CleanDir(dir.clone());
+    let hw = host_weights(45, &[LAYER, 7], false, true);
+    let mut e = engine(&hw, &[LAYER, 7], KvOptions { max_context: 1 << 16, hot_blocks: 48, warm_blocks: 200, warm_chunk_blocks: 64, cold_dir: dir.clone(), kv_format: kvf(), ..Default::default() });
+    let s = Stream::new().unwrap();
+    let n = 4003;
+    let x = xs(19, 0, n + 12);
+    let a = e.create_seq().unwrap();
+    for &l in &[LAYER, 7] {
+        run(&mut e, a, l, &x[..n], 0, &s);
+    }
+    let path = dir.join("prefix.kv");
+    e.persist_prefix(a, &path).unwrap();
+    let t0 = std::time::Instant::now();
+    let b = e.load_prefix_shared(&path).unwrap();
+    let t1 = std::time::Instant::now();
+    let c = e.load_prefix_shared(&path).unwrap();
+    println!("shared loads: first {:.1} ms (template), second {:.1} ms; shared blocks {}; tiers b {:?} c {:?}", (t1 - t0).as_secs_f64() * 1e3, t1.elapsed().as_secs_f64() * 1e3, e.stats.prefix_shared_blocks, e.tier_counts(b, LAYER), e.tier_counts(c, LAYER));
+    assert!(e.stats.prefix_shared_blocks > 0);
+    let step = |e: &mut moe_kv::SparseAttention, seqs: &[moe_api::SeqId], i: usize, label: &str| {
+        for &l in &[LAYER, 7] {
+            let want = run(e, seqs[0], l, &x[n + i..n + i + 1], n + i, &s);
+            for &q in &seqs[1..] {
+                let got = run(e, q, l, &x[n + i..n + i + 1], n + i, &s);
+                assert_eq!(bits(&got), bits(&want), "{label}: layer {l} step {i} seq {q}");
+            }
+        }
+    };
+    for i in 0..4 {
+        step(&mut e, &[a, b, c], i, "two borrowers");
+    }
+    check_copies(&mut e, b, "b");
+    check_copies(&mut e, c, "c");
+    e.free_seq(b);
+    // pressure: another long sequence cycles the hot and warm tiers
+    let d = e.create_seq().unwrap();
+    let y = xs(77, 0, 9000);
+    for &l in &[LAYER, 7] {
+        run(&mut e, d, l, &y, 0, &s);
+    }
+    for i in 4..8 {
+        step(&mut e, &[a, c], i, "after free + pressure");
+    }
+    check_copies(&mut e, c, "c after pressure");
+    // truncating into the shared prefix drops the borrow of the new tail block only
+    let t = n - 100;
+    e.truncate(a, t).unwrap();
+    e.truncate(c, t).unwrap();
+    for i in 0..3 {
+        for &l in &[LAYER, 7] {
+            let oa = run(&mut e, a, l, &x[t + i..t + i + 1], t + i, &s);
+            let oc = run(&mut e, c, l, &x[t + i..t + i + 1], t + i, &s);
+            assert_eq!(bits(&oa), bits(&oc), "truncated into prefix: layer {l} step {i}");
+        }
+    }
+    // a later borrower still sees the untouched prefix
+    let f = e.load_prefix_shared(&path).unwrap();
+    let g = e.load_prefix(&path).unwrap();
+    for i in 0..3 {
+        for &l in &[LAYER, 7] {
+            let og = run(&mut e, g, l, &x[n + i..n + i + 1], n + i, &s);
+            let of = run(&mut e, f, l, &x[n + i..n + i + 1], n + i, &s);
+            assert_eq!(bits(&of), bits(&og), "late borrower: layer {l} step {i}");
+        }
+    }
+    println!("shared prefix ok; stats {:?}", e.stats);
+    for q in [a, c, d, f, g] {
+        e.free_seq(q);
+    }
+    drop(e);
+    std::fs::remove_file(&path).unwrap();
+}
+#[test]
+fn prefix_shared() {
+    with_fmt(moe_kv::KvFormat::Fp8, prefix_shared_impl);
+}
+#[test]
+fn prefix_shared_tq4() {
+    with_fmt(moe_kv::KvFormat::Tq4, prefix_shared_impl);
+}
+
 /// Fill freed device memory with junk so that buffers allocated next start with non-zero bytes.
 fn poison_device_allocator() {
     let s = Stream::new().unwrap();

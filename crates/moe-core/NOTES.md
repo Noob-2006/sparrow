@@ -226,3 +226,16 @@ FP8/fused hc projections, larger dense sub-chunks.
   (launch/tail bound). Not changed this round.
 * lm_head: already FP8 at 93 % of DRAM bandwidth, so an FP8 tensor-core GEMV cannot gain more than ~0.1 ms;
   draft-time vocab pruning lowered MTP acceptance in the 2c measurement and stays off.
+
+## Round 3b: multi-sequence prefill
+
+* **`Qwen4Model::forward_prefill_multi(items)`** (text only, ≤ `max_prefill_rows()` = `prefill_chunk` rows):
+  * the layer-major prefill pass (`prefill.rs`) takes several sequences;
+  * `pf_layer` iterates segments (sequence, rows base..base+n, own sub-chunks) for PLE, hyper-connections,
+    DeltaNet (own state rings) and attention (own KV);
+  * the routed experts run once over all rows of the pass;
+  * `pf_finish` does hidden history, last-row logits and the MTP shadow pass per sequence.
+* **Single path:** `forward_prefill` is the one-segment case of the same code.
+* **Test:** `tiny_prefill_multi_matches_single`. Fresh and continuation prompts give logits, a decode step and
+  an MTP draft identical to single-sequence prefill (rel err 0). An oversize pass is refused and the sequences
+  are left untouched.

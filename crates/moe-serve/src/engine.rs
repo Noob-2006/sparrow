@@ -12,7 +12,7 @@ use crate::sampler::SamplingParams;
 use crate::spec::{DraftHinter, Generation, SpecConfig, SpecLm, SpecStats};
 use crate::tokenizer::TextCodec;
 use crate::vision::{MmPrompt, VisionPromptConfig};
-use moe_api::{Hidden, MmInput, Stream, VisionEncoder, VisualEmbeds};
+use moe_api::{ForwardOut, Hidden, MmInput, Stream, VisionEncoder, VisualEmbeds};
 use moe_api::SeqId;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -386,7 +386,12 @@ fn engine_loop(
         {
             metrics.queue_depth.fetch_sub(1, Relaxed);
             metrics.active.fetch_add(1, Relaxed);
-            match guarded(|| admit(lm, &mut vis, job, &codec, &cfg, &metrics)) {
+            let ta = Instant::now();
+            let ad = guarded(|| admit(lm, &mut vis, job, &codec, &cfg, &metrics));
+            if dbg {
+                eprintln!("[serve] admit {:.0} ms ({} live, {} prefilling)", 1e3 * ta.elapsed().as_secs_f64(), live.len(), pre.len());
+            }
+            match ad {
                 Ok(Admitted::Pre(p)) => pre.push_back(p),
                 Ok(Admitted::Live(l)) => {
                     for o in live.iter_mut() {
@@ -407,51 +412,101 @@ fn engine_loop(
                 }
             }
         }
-        // ---- one prefill chunk
-        if let Some(mut p) = pre.pop_front() {
+        // ---- prefill: one chunk of one prompt, or (models with a multi-sequence prefill) one pass over chunks
+        // of every waiting prompt, so the expert weights are streamed once for all of them
+        pre.retain(|p| {
             if p.job.cancel.load(Relaxed) || p.job.tx.is_closed() {
                 lm.free_seq(p.seq);
                 metrics.active.fetch_sub(1, Relaxed);
                 metrics.requests_cancelled.fetch_add(1, Relaxed);
+                false
             } else {
-                let n = p.job.req.prompt.len();
-                let chunk = if live.is_empty() || cfg.prefill_chunk == 0 { n - p.done } else { cfg.prefill_chunk.min(n - p.done) };
-                let r = guarded(|| lm.forward(p.seq, &p.job.req.prompt[p.done..p.done + chunk], false));
-                for o in live.iter_mut() {
-                    if let Some(g) = o.g.as_mut() {
-                        g.invalidate_hidden();
+                true
+            }
+        });
+        let mp = lm.max_prefill_rows();
+        if mp > 0 && pre.len() >= 2 {
+            // per prompt: everything left when nothing decodes, else at most prefill_chunk; the pass <= mp rows
+            let per = if live.is_empty() || cfg.prefill_chunk == 0 { usize::MAX } else { cfg.prefill_chunk };
+            let mut budget = mp;
+            let mut group: Vec<(Pre, usize)> = Vec::new();
+            while budget > 0
+                && let Some(p) = pre.pop_front()
+            {
+                let c = (p.job.req.prompt.len() - p.done).min(per).min(budget);
+                budget -= c;
+                group.push((p, c));
+            }
+            let tp = Instant::now();
+            let r = {
+                let items: Vec<(SeqId, &[u32])> = group.iter().map(|(p, c)| (p.seq, &p.job.req.prompt[p.done..p.done + c])).collect();
+                guarded(|| lm.forward_prefill_multi(&items))
+            };
+            if dbg {
+                eprintln!(
+                    "[serve] prefill pass: {} prompts, {} tokens in {:.0} ms ({} decoding, {} queued)",
+                    group.len(),
+                    group.iter().map(|g| g.1).sum::<usize>(),
+                    1e3 * tp.elapsed().as_secs_f64(),
+                    live.len(),
+                    pre.len() + waiting.len()
+                );
+            }
+            for o in live.iter_mut() {
+                if let Some(g) = o.g.as_mut() {
+                    g.invalidate_hidden();
+                }
+            }
+            match r {
+                Ok(outs) if outs.len() == group.len() => {
+                    // unfinished prompts go back to the front, in order
+                    let mut back = Vec::new();
+                    for ((mut p, c), out) in group.into_iter().zip(outs) {
+                        p.done += c;
+                        if p.done < p.job.req.prompt.len() {
+                            back.push(p);
+                        } else {
+                            prefilled(lm, p, &out, &cfg, &codec, &metrics, &mut live);
+                        }
+                    }
+                    for p in back.into_iter().rev() {
+                        pre.push_front(p);
                     }
                 }
-                match r {
-                    Err(e) => {
-                        lm.free_seq(p.seq);
-                        metrics.active.fetch_sub(1, Relaxed);
-                        metrics.requests_failed.fetch_add(1, Relaxed);
-                        let _ = p.job.tx.send(GenEvent::Error(format!("{e:#}")));
+                Ok(outs) => {
+                    let m = format!("forward_prefill_multi returned {} outputs for {} prompts", outs.len(), group.len());
+                    for (p, _) in group {
+                        fail_pre(lm, p, m.clone(), &metrics);
                     }
-                    Ok(out) => {
-                        p.done += chunk;
-                        if p.done < n {
-                            pre.push_front(p);
-                        } else {
-                            let hinter = cfg.hinter.as_ref().map(|f| f());
-                            match Generation::from_prefilled(lm, p.seq, &p.job.req.prompt, &out, p.job.req.params.clone(), p.spec.clone(), hinter) {
-                                Err(e) => {
-                                    lm.free_seq(p.seq);
-                                    metrics.active.fetch_sub(1, Relaxed);
-                                    metrics.requests_failed.fetch_add(1, Relaxed);
-                                    let _ = p.job.tx.send(GenEvent::Error(format!("{e:#}")));
-                                }
-                                Ok((g, first)) => {
-                                    let ttft = p.t0.elapsed().as_secs_f64();
-                                    metrics.record_ttft(ttft, ttft);
-                                    let out = OutputProcessor::new(codec.clone(), p.job.req.output.clone());
-                                    let mut l = Live { job: p.job, g: Some(g), out, acc: Delta::default(), completion: 0, max_tokens: p.max_tokens, ttft, t_dec: Instant::now(), reason: None, error: None };
-                                    l.push_all(&[first]);
-                                    live.push(l);
-                                }
-                            }
-                        }
+                }
+                Err(e) => {
+                    let m = format!("{e:#}");
+                    for (p, _) in group {
+                        fail_pre(lm, p, m.clone(), &metrics);
+                    }
+                }
+            }
+        } else if let Some(mut p) = pre.pop_front() {
+            let n = p.job.req.prompt.len();
+            let chunk = if live.is_empty() || cfg.prefill_chunk == 0 { n - p.done } else { cfg.prefill_chunk.min(n - p.done) };
+            let tp = Instant::now();
+            let r = guarded(|| lm.forward(p.seq, &p.job.req.prompt[p.done..p.done + chunk], false));
+            if dbg {
+                eprintln!("[serve] prefill chunk {chunk} tokens in {:.0} ms ({} decoding, {} queued)", 1e3 * tp.elapsed().as_secs_f64(), live.len(), pre.len() + waiting.len());
+            }
+            for o in live.iter_mut() {
+                if let Some(g) = o.g.as_mut() {
+                    g.invalidate_hidden();
+                }
+            }
+            match r {
+                Err(e) => fail_pre(lm, p, format!("{e:#}"), &metrics),
+                Ok(out) => {
+                    p.done += chunk;
+                    if p.done < n {
+                        pre.push_front(p);
+                    } else {
+                        prefilled(lm, p, &out, &cfg, &codec, &metrics, &mut live);
                     }
                 }
             }
@@ -535,6 +590,30 @@ fn engine_loop(
             } else {
                 i += 1;
             }
+        }
+    }
+}
+
+/// A prompt failed during prefill: free its sequence and report the error.
+fn fail_pre(lm: &mut dyn SpecLm, p: Pre, msg: String, metrics: &Metrics) {
+    lm.free_seq(p.seq);
+    metrics.active.fetch_sub(1, Relaxed);
+    metrics.requests_failed.fetch_add(1, Relaxed);
+    let _ = p.job.tx.send(GenEvent::Error(msg));
+}
+
+/// A prompt is fully prefilled (`out`: the forward of its last chunk): sample the first token and start decoding.
+fn prefilled(lm: &mut dyn SpecLm, p: Pre, out: &ForwardOut, cfg: &EngineConfig, codec: &Arc<dyn TextCodec>, metrics: &Metrics, live: &mut Vec<Live>) {
+    let hinter = cfg.hinter.as_ref().map(|f| f());
+    match Generation::from_prefilled(lm, p.seq, &p.job.req.prompt, out, p.job.req.params.clone(), p.spec.clone(), hinter) {
+        Err(e) => fail_pre(lm, p, format!("{e:#}"), metrics),
+        Ok((g, first)) => {
+            let ttft = p.t0.elapsed().as_secs_f64();
+            metrics.record_ttft(ttft, ttft);
+            let out = OutputProcessor::new(codec.clone(), p.job.req.output.clone());
+            let mut l = Live { job: p.job, g: Some(g), out, acc: Delta::default(), completion: 0, max_tokens: p.max_tokens, ttft, t_dec: Instant::now(), reason: None, error: None };
+            l.push_all(&[first]);
+            live.push(l);
         }
     }
 }

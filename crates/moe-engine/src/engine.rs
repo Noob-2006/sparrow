@@ -78,6 +78,10 @@ pub struct EngineOptions {
     pub kv_auto: bool,
     /// warm up the KV tiers (NVMe -> RAM, recent blocks -> VRAM) after every prefill / prefix load
     pub kv_warm: bool,
+    /// Round 3b: the server prefills all waiting prompts in one pass (experts streamed once per pass)
+    pub prefill_multi: bool,
+    /// Round 3b: sequences loaded from one prefix file share its RAM copy (loaded once; later loads borrow it)
+    pub prefix_shared: bool,
     /// FP8 indexer keys: None = auto (FP8 beyond 2M context, bf16 below; M5 recommendation). FP8 halves the
     /// indexer scan (M5: 1M decode attention 7.2 ms vs ~13 ms) at ~1% selection difference vs HF.
     pub kv_idx_fp8: Option<bool>,
@@ -162,6 +166,8 @@ impl Default for EngineOptions {
             kv_ram_gb: 0.0,
             kv_auto: true,
             kv_warm: true,
+            prefill_multi: true,
+            prefix_shared: true,
             kv_idx_fp8: None,
             kv_idx_shadow: 0,
             kv_idx_rerank: None,
@@ -511,7 +517,7 @@ impl MoeEngine {
     pub fn load_prefix(&mut self, base: &std::path::Path) -> Result<SeqId> {
         let Some(sp) = self.split.clone() else { bail!("no attention handle") };
         let st = std::fs::read(base.with_extension("state")).with_context(|| format!("{}", base.with_extension("state").display()))?;
-        let (a, b) = sp.lock().load_pair(base)?;
+        let (a, b) = sp.lock().load_pair(base, self.opts.prefix_shared)?;
         let seq = self.model.import_seq(a, b, &st)?;
         let toks = {
             let n = self.model.seq_len(seq);
@@ -581,6 +587,10 @@ impl MoeEngine {
             }
         }
         let mut am = Vec::new();
+        // MOE_SERVE_DEBUG=1: engine-side breakdown of every prefill forward (>= 64 tokens)
+        static PDBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pdbg = *PDBG.get_or_init(|| std::env::var("MOE_SERVE_DEBUG").is_ok_and(|v| v != "0")) && tokens.len() >= 64;
+        let snap0 = pdbg.then(|| (crate::report::Snap::take(self), Instant::now(), self.model.seq_len(seq)));
         let r = match mm {
             Some(m) => self.model.forward_mm(seq, m, all_logits),
             None if greedy => self.model.forward_argmax(seq, tokens).map(|(a, h)| {
@@ -594,6 +604,11 @@ impl MoeEngine {
             if let Some(s) = self.warm_kv(seq)? {
                 note(&mut self.log, self.opts.verbose, s);
             }
+        }
+        if let Some((s0, t0, l0)) = snap0 {
+            let dt = t0.elapsed().as_secs_f64();
+            let s1 = crate::report::Snap::take(self);
+            eprintln!("[engine] prefill {} tokens at pos {l0} in {:.3}s | {}", tokens.len(), dt, s1.delta(&s0).summary(dt, tokens.len()));
         }
         if r.is_err() {
             let n = self.model.seq_len(seq);
@@ -665,6 +680,63 @@ impl MoeEngine {
                 }
                 self.dbg_batch.0 = 0;
             }
+        }
+        if r.is_err() {
+            for it in items {
+                let n = self.model.seq_len(it.seq);
+                if let Some(h) = self.hist.get_mut(&it.seq) {
+                    h.truncate(n);
+                }
+            }
+        }
+        r
+    }
+
+    /// Round 3b: prefill several sequences in one pass (see `Qwen4Model::forward_prefill_multi`): the routed
+    /// experts of every layer are streamed once for all prompts. Returns the last-row logits per item.
+    pub fn forward_prefill_multi(&mut self, items: &[moe_core::BatchItem<'_>]) -> Result<Vec<Vec<f32>>> {
+        for it in items {
+            if self.adopted.contains(&it.seq) {
+                bail!("forward_prefill_multi: sequence {} still has to consume its adopted prefix (use forward first)", it.seq);
+            }
+            if self.opts.attn == AttnKind::Sparse {
+                let len = self.model.seq_len(it.seq);
+                anyhow::ensure!(len + it.tokens.len() <= self.opts.max_context, "sequence {} would exceed --max-context {}", it.seq, self.opts.max_context);
+            }
+        }
+        if self.opts.pin_main && self.opts.moe == MoeKind::Hybrid && self.pinned_thread != Some(std::thread::current().id()) {
+            if let Some(&c) = crate::report::p_cores().last() {
+                crate::report::pin_current_thread(c);
+            }
+            self.pinned_thread = Some(std::thread::current().id());
+        }
+        {
+            let mut s = self.step.lock();
+            s.tokens.clear();
+            for it in items {
+                s.tokens.extend_from_slice(it.tokens);
+            }
+            s.new_step = true;
+        }
+        for it in items {
+            if let Some(h) = self.hist.get_mut(&it.seq) {
+                let pos0 = h.len();
+                h.extend_from_slice(it.tokens);
+                if let Some(e) = &self.engram {
+                    e.prefetch(h, pos0, it.tokens.len());
+                }
+            }
+        }
+        self.multi_seq.store(false, std::sync::atomic::Ordering::Relaxed);
+        static PDBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pdbg = *PDBG.get_or_init(|| std::env::var("MOE_SERVE_DEBUG").is_ok_and(|v| v != "0"));
+        let ntok: usize = items.iter().map(|i| i.tokens.len()).sum();
+        let snap0 = pdbg.then(|| (crate::report::Snap::take(self), Instant::now()));
+        let r = self.model.forward_prefill_multi(items);
+        if let Some((s0, t0)) = snap0 {
+            let dt = t0.elapsed().as_secs_f64();
+            let s1 = crate::report::Snap::take(self);
+            eprintln!("[engine] prefill pass: {} sequences, {ntok} tokens in {:.3}s | {}", items.len(), dt, s1.delta(&s0).summary(dt, ntok));
         }
         if r.is_err() {
             for it in items {
@@ -768,6 +840,21 @@ impl moe_serve::SpecLm for MoeEngine {
     }
     fn seq_hidden(&self, seq: SeqId) -> Option<Hidden> {
         self.model.seq_hidden(seq)
+    }
+    fn max_prefill_rows(&self) -> usize {
+        if self.opts.prefill_multi { self.model.max_prefill_rows() } else { 0 }
+    }
+    fn forward_prefill_multi(&mut self, items: &[(SeqId, &[u32])]) -> Result<Vec<ForwardOut>> {
+        let bi: Vec<moe_core::BatchItem> = items.iter().map(|&(seq, tokens)| moe_core::BatchItem { seq, tokens }).collect();
+        let logits = MoeEngine::forward_prefill_multi(self, &bi)?;
+        items
+            .iter()
+            .zip(logits)
+            .map(|(&(seq, _), l)| {
+                let h = self.model.seq_hidden(seq).ok_or_else(|| anyhow::anyhow!("sequence {seq} has no hidden state after prefill"))?;
+                Ok(ForwardOut { logits: l, n_out: 1, last_hidden: h })
+            })
+            .collect()
     }
     fn max_rollback(&self) -> usize {
         self.model.options().state_ring - 1

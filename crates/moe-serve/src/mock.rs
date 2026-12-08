@@ -173,6 +173,8 @@ pub struct MockLm {
     logit_fn: LogitFn,
     pub draft_quality: f32,
     pub chain_supported: bool,
+    /// Round 3b: `max_prefill_rows` (0 = no multi-sequence prefill)
+    pub prefill_rows: usize,
     pub cost: MockCost,
     seqs: HashMap<SeqId, Vec<u32>>,
     next_seq: SeqId,
@@ -192,6 +194,7 @@ impl MockLm {
             logit_fn,
             draft_quality,
             chain_supported: true,
+            prefill_rows: 0,
             cost: MockCost::default(),
             seqs: HashMap::new(),
             next_seq: 1,
@@ -351,6 +354,40 @@ impl SpecLm for MockLm {
             spin(self.cost.forward + self.cost.per_token * ntok);
         }
         Ok(out)
+    }
+    fn max_prefill_rows(&self) -> usize {
+        self.prefill_rows
+    }
+    /// Round 3b: a multi-sequence prefill costs one forward (+ per-token cost per row), like a pass whose
+    /// experts are streamed once.
+    fn forward_prefill_multi(&mut self, items: &[(SeqId, &[u32])]) -> Result<Vec<ForwardOut>> {
+        if self.prefill_rows == 0 {
+            bail!("multi-sequence prefill disabled");
+        }
+        let ntok: usize = items.iter().map(|i| i.1.len()).sum();
+        if ntok > self.prefill_rows {
+            bail!("{ntok} rows > {}", self.prefill_rows);
+        }
+        let cost = std::mem::take(&mut self.cost);
+        let mut outs = Vec::with_capacity(items.len());
+        let r: Result<()> = (|| {
+            for &(seq, toks) in items {
+                outs.push(self.forward(seq, toks, false)?);
+            }
+            Ok(())
+        })();
+        self.cost = cost;
+        r?;
+        self.stats.forwards = self.stats.forwards + 1 - items.len() as u64;
+        if !self.cost.forward.is_zero() || !self.cost.per_token.is_zero() {
+            spin(self.cost.forward + self.cost.per_token * ntok as u32);
+        }
+        // per-sequence hidden states that stay valid (the forwards above invalidated each other's)
+        for (o, &(seq, _)) in outs.iter_mut().zip(items) {
+            let ctx = self.seqs[&seq].clone();
+            o.last_hidden = self.alloc_hidden(vec![ctx]);
+        }
+        Ok(outs)
     }
     fn mtp_draft_chain(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(Vec<f32>, Option<Hidden>)> {
         if !self.chain_supported {

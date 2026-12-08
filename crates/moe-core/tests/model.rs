@@ -646,3 +646,53 @@ fn tiny_forward_batch_matches_single() {
         }
     }
 }
+
+/// Round 3b: a multi-sequence prefill pass (`forward_prefill_multi`) leaves every sequence where a single-sequence
+/// prefill of the same tokens does: last-row logits of a fresh prompt and of a continuation (multi-sub-chunk
+/// items), then a decode step and an MTP draft from the resulting state.
+#[test]
+fn tiny_prefill_multi_matches_single() {
+    use moe_core::BatchItem;
+    let dir = need_tiny!();
+    let g = golden(&dir);
+    let p = &g.prompt;
+    let prompts: Vec<Vec<u32>> = vec![p[..12].to_vec(), p[3..14].to_vec(), p.iter().rev().take(5).copied().collect()];
+    let more: Vec<Vec<u32>> = (0..3).map(|i| (0..[6, 19, 9][i]).map(|k| p[(7 * i + 3 * k + 2) % p.len()]).collect()).collect();
+    let next: Vec<u32> = (0..3).map(|i| p[(11 * i + 5) % p.len()]).collect();
+    let opts = ModelOptions { chunk: 8, prefill_min: 4, prefill_chunk: 64, ..ModelOptions::exact() };
+    // reference: every sequence alone
+    let mut refm = load(&dir, opts.clone());
+    let mut want: Vec<[Vec<f32>; 4]> = vec![];
+    for i in 0..3 {
+        let s = refm.new_seq().unwrap();
+        let a = refm.forward(s, &prompts[i], false).unwrap().logits;
+        let b = refm.forward(s, &more[i], false).unwrap().logits;
+        let c = refm.forward(s, &next[i..i + 1], true).unwrap().logits;
+        let h = refm.seq_hidden(s).unwrap();
+        let d = refm.mtp_draft(s, &h, next[(i + 1) % 3]).unwrap();
+        want.push([a, b, c, d]);
+    }
+    let mut m = load(&dir, opts);
+    let seqs: Vec<_> = (0..3).map(|_| m.new_seq().unwrap()).collect();
+    let it: Vec<BatchItem> = (0..3).map(|i| BatchItem { seq: seqs[i], tokens: &prompts[i] }).collect();
+    let a = m.forward_prefill_multi(&it).unwrap();
+    let it: Vec<BatchItem> = (0..3).map(|i| BatchItem { seq: seqs[i], tokens: &more[i] }).collect();
+    let b = m.forward_prefill_multi(&it).unwrap();
+    for i in 0..3 {
+        assert_eq!(m.seq_len(seqs[i]), prompts[i].len() + more[i].len());
+        let c = m.forward(seqs[i], &next[i..i + 1], true).unwrap().logits;
+        let h = m.seq_hidden(seqs[i]).unwrap();
+        let d = m.mtp_draft(seqs[i], &h, next[(i + 1) % 3]).unwrap();
+        for (k, (got, w)) in [&a[i], &b[i], &c, &d].into_iter().zip(&want[i]).enumerate() {
+            let e = rel_err(got, w);
+            println!("seq {i} stage {k}: rel err {e:.3e}, argmax {} vs {}", argmax(got), argmax(w));
+            assert!(e < 1e-2, "seq {i} stage {k}: rel err {e}");
+            assert_eq!(argmax(got), argmax(w), "seq {i} stage {k}");
+        }
+    }
+    // a pass larger than max_prefill_rows is refused without touching the sequences
+    let big = vec![p[0]; m.max_prefill_rows() + 1];
+    let n0 = m.seq_len(seqs[0]);
+    assert!(m.forward_prefill_multi(&[BatchItem { seq: seqs[0], tokens: &big }]).is_err());
+    assert_eq!(m.seq_len(seqs[0]), n0);
+}

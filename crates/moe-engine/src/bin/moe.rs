@@ -16,6 +16,8 @@
 //!   --save-prefix BASE (prefill all but the last prompt token once, persist model state + KV to BASE.*)
 //!   --load-prefix BASE (every run starts from the persisted prefix instead of prefilling it)
 //!   --kv-auto on|off (RAM tier sized to hold max-context) --kv-warm on|off (tier warm-up after prefill / load)
+//!   --prefill-multi on|off (serve: prefill all waiting prompts in one pass, experts streamed once; default on)
+//!   --prefix-shared on|off (sequences loaded from one prefix file share one RAM copy of it; default on)
 //!   --state-ring N (DeltaNet state ring slots, default 4; 2 = less VRAM per sequence, spec k <= 1) --kv-seqs N (size
 //!   the automatic KV RAM tier for N sequences of --max-context) --kv-promote N (RAM->VRAM promotions per layer step;
 //!   0 = zero-copy only) --kv-promote-quota on|off (per-sequence hot-pool quota with many sequences)
@@ -137,6 +139,8 @@ fn parse_engine_flag(o: &mut EngineOptions, a: &str, it: &mut dyn Iterator<Item 
         "--kv-idx-tq4" => o.kv_idx_tq4 = parse_kind(&v(a)?, &[("off", 0u8), ("on", 1), ("scan", 2)])?,
         "--kv-idx-rerank" => o.kv_idx_rerank = parse_kind(&v(a)?, &[("auto", None), ("on", Some(true)), ("off", Some(false))])?,
         "--kv-warm" => o.kv_warm = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
+        "--prefill-multi" => o.prefill_multi = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
+        "--prefix-shared" => o.prefix_shared = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--hot-blocks" => o.hot_blocks = v(a)?.parse()?,
         "--state-ring" => o.state_ring = v(a)?.parse()?,
         "--kv-seqs" => o.kv_seqs = v(a)?.parse()?,

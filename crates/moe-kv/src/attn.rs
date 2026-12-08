@@ -155,6 +155,8 @@ pub struct KvStats {
     pub shadow_overlap_min: f64,
     /// promote_quota: layer steps whose promotion candidates were all refused by the per-sequence hot quota
     pub promo_skipped: u64,
+    /// round 3b: complete prefix blocks that sequences borrowed from a shared prefix template (`load_prefix_shared`)
+    pub prefix_shared_blocks: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -168,10 +170,14 @@ struct BlockMeta {
     raw: Option<(u32, u64)>,
     /// raw indexer keys still in the pinned raw staging ring (slot), not yet written to NVMe
     rstage: i32,
+    /// round 3b: warm slot of a shared prefix template (never evicted while the template lives)
+    pin: bool,
+    /// round 3b: `warm` is a template's pinned slot, borrowed (read-only), not owned by this block
+    borrowed: bool,
 }
 impl BlockMeta {
     fn new() -> Self {
-        Self { hot: -1, warm: -1, cold: None, complete: false, promo: false, raw: None, rstage: -1 }
+        Self { hot: -1, warm: -1, cold: None, complete: false, promo: false, raw: None, rstage: -1, pin: false, borrowed: false }
     }
     fn cold_only(&self) -> bool {
         self.hot < 0 && self.warm < 0 && self.cold.is_some()
@@ -393,6 +399,8 @@ pub struct SparseAttention {
     hot: HotPool,
     warm: WarmPool,
     warm_locked: Vec<bool>,
+    /// round 3b: prefix file -> hidden template sequence holding its pinned warm blocks (`load_prefix_shared`)
+    shared_prefix: Vec<(std::path::PathBuf, SeqId)>,
     hot_locked: Vec<bool>,
     cold: ColdStore,
     seqs: HashMap<SeqId, Seq>,
@@ -526,6 +534,7 @@ impl SparseAttention {
             inv_freq,
             hot: HotPool::new(opts.hot_blocks, hot_bytes)?,
             warm_locked: vec![false; opts.warm_blocks],
+            shared_prefix: Vec::new(),
             hot_locked: vec![false; opts.hot_blocks],
             warm,
             cold: ColdStore::new(&opts.cold_dir, hot_bytes),
@@ -836,7 +845,7 @@ impl SparseAttention {
         let locked = &self.warm_locked;
         let Some(v) = self.warm.clock.victim(|i, o| {
             let m = &seqs[&o.seq].layers[o.layer as usize].blocks[o.block as usize];
-            !locked[i as usize] && m.complete && !m.promo && m.warm >= 0
+            !locked[i as usize] && m.complete && !m.promo && m.warm >= 0 && !m.pin
         }) else {
             return Ok(None);
         };
@@ -2156,7 +2165,14 @@ impl SparseAttention {
                     self.with_meta(r, |m| m.hot = -1);
                     self.set_table(seq, li, b, dev);
                 }
-                if to_cold && m.warm >= 0 {
+                if to_cold && m.warm >= 0 && m.borrowed {
+                    // a shared prefix slot: drop the reference only (the template keeps the data)
+                    self.with_meta(r, |m| {
+                        m.warm = -1;
+                        m.borrowed = false;
+                    });
+                    self.set_table(seq, li, b, 0);
+                } else if to_cold && m.warm >= 0 {
                     if m.cold.is_none() {
                         let loc = self.cold.write_block(self.warm.slice(m.warm as u32))?;
                         self.with_meta(r, |m| m.cold = Some(loc));
@@ -2238,7 +2254,7 @@ impl SparseAttention {
         if m.hot >= 0 && !keep_hot {
             self.hot.clock.release(m.hot as u32);
         }
-        if m.warm >= 0 {
+        if m.warm >= 0 && !m.borrowed {
             self.warm.clock.release(m.warm as u32);
         }
         if let Some(loc) = m.cold {
@@ -2256,6 +2272,7 @@ impl SparseAttention {
                 m.hot = -1;
             }
             m.warm = -1;
+            m.borrowed = false;
             m.cold = None;
             m.complete = false;
             m.promo = false;
@@ -2487,6 +2504,59 @@ impl SparseAttention {
         self.flush_tables(&s)?;
         sync_at(&s, 2202)?;
         Ok(seq)
+    }
+
+    /// Round 3b: `load_prefix` for many sequences of one prefix file. The first call loads the file into a hidden
+    /// template sequence and brings all its complete blocks into the warm (RAM) tier, pinned; every call then
+    /// returns a new sequence whose complete prefix blocks borrow the template's warm slots (no NVMe read, no RAM
+    /// copy: the prefix is held in RAM once for all sequences). Only the incomplete last block of each layer and
+    /// the indexer keys are per sequence. Blocks the template could not fit in the warm tier stay cold (on NVMe)
+    /// per sequence. A borrowed block never becomes writable while borrowed (truncating into it drops the borrow).
+    pub fn load_prefix_shared(&mut self, path: &Path) -> Result<SeqId> {
+        let tpl = match self.shared_prefix.iter().find(|(p, _)| p == path) {
+            Some(&(_, t)) => t,
+            None => {
+                let t = self.load_prefix(path)?;
+                let s = Stream::new()?;
+                self.warm_up(t, 0, &s)?;
+                for li in 0..self.layer_ids.len() {
+                    for m in self.seqs.get_mut(&t).unwrap().layers[li].blocks.iter_mut() {
+                        if m.complete && m.warm >= 0 {
+                            m.pin = true;
+                        }
+                    }
+                }
+                self.shared_prefix.push((path.to_path_buf(), t));
+                t
+            }
+        };
+        let c = self.load_prefix(path)?;
+        let mut shared = 0usize;
+        for li in 0..self.layer_ids.len() {
+            let nb = self.seqs[&c].layers[li].blocks.len();
+            for b in 0..nb {
+                let tm = self.seqs[&tpl].layers[li].blocks[b];
+                let cm = self.seqs[&c].layers[li].blocks[b];
+                if !(tm.pin && tm.warm >= 0 && cm.complete && cm.warm < 0) {
+                    continue;
+                }
+                let w = tm.warm;
+                self.with_meta(BlockRef { seq: c, layer: li as u16, block: b as u32 }, |m| {
+                    m.warm = w;
+                    m.borrowed = true;
+                });
+                if cm.hot < 0 {
+                    let d = self.warm.dev(w as u32);
+                    self.set_table(c, li, b, d);
+                }
+                shared += 1;
+            }
+        }
+        let s = Stream::new()?;
+        self.flush_tables(&s)?;
+        sync_at(&s, 2190)?;
+        self.stats.prefix_shared_blocks += shared as u64;
+        Ok(c)
     }
 
     fn restore_ring(&mut self, seq: SeqId, li: usize, p0: usize, p1: usize, b: usize, payload: &[u8], s: &Stream) -> Result<()> {

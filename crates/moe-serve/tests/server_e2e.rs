@@ -420,3 +420,41 @@ fn continuous_batching_concurrent_requests() {
     assert!(!cancelled.ends_with(" 0"), "{cancelled}");
     assert!(t_batch < 0.6 * t_solo, "batching gave no speed-up: {t_batch:.2}s vs {t_solo:.2}s");
 }
+
+/// Round 3b: prompts that wait together are prefilled in one multi-sequence pass (`SpecLm::forward_prefill_multi`):
+/// same outputs as one-at-a-time prefill, and a burst of long prompts gets its first tokens much sooner.
+#[test]
+fn batched_prefill_of_waiting_prompts() {
+    let mk = |rows: usize| {
+        let mut m = MockLm::toy_chat(0.8);
+        m.cost = MockCost { forward: Duration::from_millis(60), per_token: Duration::from_micros(20), mtp: Duration::from_millis(1) };
+        m.prefill_rows = rows;
+        Box::new(m) as Box<dyn SpecLm>
+    };
+    let prompts: Vec<String> = (0..6).map(|i| format!("Prompt {i}: {}", "long context words ".repeat(20 + 7 * i))).collect();
+    let body = |p: &str| json!({"prompt": p, "max_tokens": 12, "temperature": 0, "ignore_eos": true, "speculative": false});
+    let run = |rows: usize, chunk: usize| {
+        let srv = start_cfg(mk(rows), EngineConfig { max_queue: 16, default_max_tokens: 512, max_batch: 8, prefill_chunk: chunk, ..Default::default() });
+        let addr = srv.addr;
+        let t = Instant::now();
+        let hs: Vec<_> = prompts.iter().map(|p| {
+            let b = body(p);
+            std::thread::spawn(move || post(addr, "/v1/completions", b))
+        }).collect();
+        let out: Vec<String> = hs.into_iter().map(|h| {
+            let (st, v) = h.join().unwrap();
+            assert_eq!(st, 200, "{v}");
+            assert_eq!(v["usage"]["completion_tokens"], 12);
+            v["choices"][0]["text"].as_str().unwrap().to_string()
+        }).collect();
+        (out, t.elapsed().as_secs_f64())
+    };
+    let (want, t_one) = run(0, 0);
+    let (got, t_multi) = run(8192, 0);
+    assert_eq!(got, want, "batched prefill changed the outputs");
+    // small pass budget: prompts split over several passes / chunks, still the same outputs
+    let (got2, _) = run(300, 128);
+    assert_eq!(got2, want, "chunked batched prefill changed the outputs");
+    eprintln!("[e2e] 6 long prompts at once: one prefill at a time {t_one:.2}s, batched prefill {t_multi:.2}s");
+    assert!(t_multi < 0.75 * t_one, "batched prefill gave no speed-up: {t_multi:.2}s vs {t_one:.2}s");
+}

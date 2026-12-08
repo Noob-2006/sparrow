@@ -180,3 +180,29 @@ a direct encode). `cargo test -p moe-serve` now runs 35 tests.
   * TTFT: grows by about 3.4 s per queued long request, because suffix prefills are serialized.
 * `SpecLm::take_prefix` (default None) lets admission skip an engine-side cached prefix when the token prompt
   extends it.
+
+## Round 3b: batched prefill (TTFT under load)
+
+* **Problem:** with staggered long requests, each new request was prefilled alone and admission loaded its
+  prefix alone. Measured per 262K request (1,143-token suffix): prefix load 0.85 s, prefill 1.95 s (attention
+  0.7 s; the rest is streaming ~19 GB of experts over PCIe). Every prefill streams nearly the same experts.
+* **Scheduler:** when at least 2 prompts are waiting and the model reports `SpecLm::max_prefill_rows() > 0`, one
+  `forward_prefill_multi` pass takes a chunk of every waiting prompt (whole remaining prompt when nothing
+  decodes, else ≤ `--prefill-chunk`; total ≤ `max_prefill_rows`). Unfinished prompts go back to the front in
+  order. One waiting prompt keeps the old single-prompt path.
+* **`SpecLm` additions (defaults keep old behaviour):** `max_prefill_rows` (0 = off) and `forward_prefill_multi`
+  (per item: `ForwardOut` of its last row; `last_hidden` is a per-sequence buffer).
+* **Engine flags:** `--prefill-multi on|off` and `--prefix-shared on|off` (both default on).
+* **Measured** (8 × 262,360-token requests, 1 s apart, tq4, `--long-concurrency --max-batch 8 --prefill-chunk 2048`):
+
+  | | TTFT mean | TTFT max | wall | admit/request |
+  |---|---|---|---|---|
+  | round 3 | 11.2 s | 16.1 s | 32.9 s | 0.85 s |
+  | + batched prefill | 8.9 s | 13.3 s | 34.7 s | 0.88 s |
+  | + shared prefix | **4.4 s** | **5.9 s** | 22.2 s | 0.20 s |
+
+  A 5-prompt pass took 4.5 s instead of 5 × 1.95 s. Steady 8-stream decode is unchanged (~78 ms/step).
+* **Mock test:** `batched_prefill_of_waiting_prompts` (same outputs as one-at-a-time prefill, also with a
+  small pass budget).
+* **Still open:** attention is ~0.7 s per 1,143-token suffix at 262K and is not shared between prompts, so
+  a pass grows with the number of prompts. Decoding requests pause for the whole pass.

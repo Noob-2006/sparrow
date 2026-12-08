@@ -626,3 +626,17 @@ At 1M, decode with the tq4 rerank copy runs at 35.0 tok/s (MTP off), the same as
 * **`forward_multi` still syncs once per layer** while any batched (seq, layer) has NVMe-only blocks. Size the warm tier for all sequences to avoid it.
 * **The KV formats are not wired into the dense (non-sparse) path.** `DenseAttentionBaseline` is FP8/bf16 only.
 * **No per-layer mixed formats.** The literature suggests keeping boundary layers at higher precision; this was not tried.
+
+## Round 3b: shared prefix in RAM
+
+* **`SparseAttention::load_prefix_shared(path)`:** the first call loads the prefix file into a hidden template
+  sequence and warms all its complete blocks into RAM, pinned (`BlockMeta::pin`: never a warm victim). Each call
+  returns a sequence whose complete prefix blocks borrow those slots (`BlockMeta::borrowed`). There is no NVMe
+  read and no RAM copy per sequence. The incomplete last block and the indexer keys stay per sequence.
+* **Release paths:** `drop_block_copies` and the spill-to-cold path drop only the borrow, never the slot.
+  Truncating into the prefix makes the new tail block writable in VRAM and drops its borrow first.
+* **Template lifetime:** the template lives as long as the `SparseAttention`. Its cost is one sequence's
+  device indexer buffers plus one hot block per layer.
+* **Tests:** `prefix_shared` and `prefix_shared_tq4`. Borrowers decode bit-identically to the source sequence,
+  also after freeing a borrower, warm/hot pressure from another sequence, and truncation into the prefix.
+* **Real model, 262K prefix:** the second and later loads take 0.20 s instead of 0.85 s.
