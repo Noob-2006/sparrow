@@ -234,6 +234,7 @@ unsafe extern "C" {
     pub fn moe_core_fill_f32(p: *mut f32, v: f32, n: i64, s: cudaStream_t);
     pub fn moe_core_copy(dst: *mut c_void, src: *const c_void, bytes: usize, s: cudaStream_t) -> i32;
     pub fn moe_core_argmax_rows(x: *const f32, n: i32, ld: i32, rows: i32, out: *mut i32, s: cudaStream_t);
+    pub fn moe_core_maxprob(x: *const f32, n: i32, out: *mut f32, s: cudaStream_t);
     pub fn moe_core_add2(x: *mut f32, a: *const f32, b: *const f32, n: i32, s: cudaStream_t);
     pub fn moe_core_moe_combine(routed: *mut f32, shared: *const f32, ldsh: i32, sg: *const f32, ldsg: i32, h: i32, t: i32, s: cudaStream_t);
     pub fn moe_core_router_topk(

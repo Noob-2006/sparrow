@@ -506,6 +506,9 @@ struct Engine {
     draft: Option<DraftVocab>,
     /// int4 copy of the FP8 lm_head (q nibbles, fp16 scales) used only by greedy MTP drafts (`set_draft_q4`)
     draft_q4: Option<(DeviceBuffer, DeviceBuffer)>,
+    /// top-1 probability of the last int4 draft (when `want_draft_p`)
+    want_draft_p: bool,
+    last_draft_p: f32,
     /// inside `mtp_draft_argmax`
     drafting: bool,
     /// round 3 multi-sequence decode: sequences of the current batched step (empty = single-sequence pass)
@@ -1251,8 +1254,14 @@ impl Engine {
             for rr in rows.clone() {
                 gpu::gemv_q4(q.ptr(), sc.ptr(), vn, h, self.ws.mixed.ptr().offset(rr * h * 2), self.ws.logits.ptr(), s)?;
                 gpu::argmax_rows(self.ws.logits.ptr(), vn, vn, 1, self.pin_argmax.as_ptr() as *mut i32, s)?;
+                if self.want_draft_p {
+                    gpu::maxprob(self.ws.logits.ptr(), vn, unsafe { (self.pin_argmax.as_ptr() as *mut f32).add(4) }, s)?;
+                }
                 s.synchronize()?;
                 let i = unsafe { *(self.pin_argmax.as_ptr() as *const i32) } as u32;
+                if self.want_draft_p {
+                    self.last_draft_p = unsafe { *(self.pin_argmax.as_ptr() as *const f32).add(4) };
+                }
                 self.argmax_out.push(i);
             }
             return Ok(());
@@ -1451,7 +1460,7 @@ impl Qwen4Model {
         }
         Ok(Self {
             w,
-            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, draft_q4: None, drafting: false, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
+            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, draft_q4: None, want_draft_p: false, last_draft_p: 0.0, drafting: false, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
             seqs: HashMap::new(),
             next_seq: 1,
         })
@@ -1535,6 +1544,7 @@ impl Qwen4Model {
         self.e.argmax_mode = true;
         self.e.drafting = true;
         self.e.argmax_out.clear();
+        self.e.last_draft_p = f32::NAN;
         let r = self.mtp_draft_chain(seq, hidden, next_token);
         self.e.argmax_mode = false;
         self.e.drafting = false;
@@ -1563,6 +1573,15 @@ impl Qwen4Model {
         self.e.stream.synchronize()?;
         self.e.draft_q4 = Some((q, sc));
         Ok(())
+    }
+
+    /// Compute the top-1 probability of each int4 draft (`last_draft_p`; ~one extra pass over the draft logits).
+    pub fn set_want_draft_p(&mut self, on: bool) {
+        self.e.want_draft_p = on;
+    }
+    /// Top-1 probability of the last int4 draft (0 unless `set_want_draft_p`).
+    pub fn last_draft_p(&self) -> f32 {
+        self.e.last_draft_p
     }
 
     /// Greedy MTP drafts score only the first `rows` lm_head rows (rounded down to 128; 0 = full vocabulary).

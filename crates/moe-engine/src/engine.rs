@@ -887,6 +887,11 @@ impl moe_serve::SpecLm for MoeEngine {
         let (t, h) = MoeEngine::mtp_draft_argmax(self, seq, hidden, next_token)?;
         Ok((t, Some(h)))
     }
+    fn mtp_draft_argmax_p(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(u32, Option<Hidden>, f32)> {
+        self.model.set_want_draft_p(true);
+        let (t, h) = MoeEngine::mtp_draft_argmax(self, seq, hidden, next_token)?;
+        Ok((t, Some(h), self.model.last_draft_p()))
+    }
     fn max_batch_rows(&self) -> usize {
         moe_core::MAX_BATCH_ROWS
     }

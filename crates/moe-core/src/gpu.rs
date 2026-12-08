@@ -748,3 +748,10 @@ pub fn linear_q8(w: &LinW, x: DevPtr, ldx: usize, y: DevPtr, ldy: usize, t: usiz
         linear(w, x, ldx, y, ldy, t, acc, s)
     }
 }
+
+/// Top-1 softmax probability of one f32 row (written to `out`, host-visible pinned memory or device).
+pub fn maxprob(x: DevPtr, n: usize, out: *mut f32, s: &Stream) -> Result<()> {
+    unsafe { ffi::moe_core_maxprob(cp(x), n as i32, out, s.raw()) };
+    last_error("maxprob")?;
+    Ok(())
+}

@@ -46,6 +46,12 @@ pub trait SpecLm: CausalLm {
         }
         Ok((b as u32, h))
     }
+    /// Greedy draft with its confidence (ADDED, round 4): `mtp_draft_argmax` plus the draft distribution's top-1
+    /// probability (NaN = not available: the caller then does not gate on confidence).
+    fn mtp_draft_argmax_p(&mut self, seq: SeqId, hidden: &Hidden, next_token: u32) -> Result<(u32, Option<Hidden>, f32)> {
+        let (t, h) = self.mtp_draft_argmax(seq, hidden, next_token)?;
+        Ok((t, h, f32::NAN))
+    }
     /// Round 3 (continuous batching): most rows one `forward_batch` call takes (sum over its items).
     /// Deepest rollback `truncate` supports right after a forward (speculation drafts at most this many tokens;
     /// e.g. the engine's linear-attention state ring - 1).
@@ -207,11 +213,75 @@ pub struct SpecConfig {
     pub draft_cost: f32,
     /// Extra verify cost per drafted token relative to one decode forward.
     pub verify_token_cost: f32,
+    /// Round 4: greedy speculation decides per draft from its confidence (`ConfGate`) when the model reports it
+    /// (default off: `MOE_CONF_GATE=1`; at 256K a draft costs ~1.9 ms and gating only breaks even).
+    pub conf_gate: bool,
 }
 
 impl Default for SpecConfig {
     fn default() -> Self {
-        Self { enabled: true, max_k: 3, adaptive: true, reuse_hidden_for_chain: false, draft_cost: 0.08, verify_token_cost: 0.03 }
+        Self { enabled: true, max_k: 3, adaptive: true, reuse_hidden_for_chain: false, draft_cost: 0.08, verify_token_cost: 0.03, conf_gate: std::env::var("MOE_CONF_GATE").is_ok_and(|v| v == "1") }
+    }
+}
+
+/// Round 4: confidence-gated greedy speculation. A draft's top-1 probability p predicts its acceptance well
+/// (measured at 256K: p < 0.3 -> 17 %, p >= 0.95 -> 98 %). With a calibration acc_d(p) (per depth, online EMA per
+/// p bin), the chain probability P (all drafts so far accepted), the verify cost per extra row b, the draft cost D
+/// and the current rate r (tokens/s):
+/// * draft d joins the verify only if P * acc_d(p) >= b * r (its expected tokens pay for its verify row);
+/// * another draft is made only if P * acc_d(p) >= (D + b) * r (the next one, as likely as this one, would pay
+///   for its draft and its row).
+/// Simulated on recorded 256K traces: +7 % tokens/s over the best fixed k.
+#[derive(Debug, Clone)]
+pub struct ConfGate {
+    cal: [[f64; 7]; 3],
+    rate: f64,
+}
+
+impl Default for ConfGate {
+    fn default() -> Self {
+        let d1 = [0.17, 0.38, 0.51, 0.67, 0.81, 0.88, 0.98];
+        let d2 = [0.17, 0.21, 0.44, 0.70, 0.72, 0.75, 0.89];
+        Self { cal: [d1, d2, d2], rate: 0.0 }
+    }
+}
+
+impl ConfGate {
+    const BINS: [f32; 6] = [0.3, 0.5, 0.7, 0.8, 0.9, 0.95];
+    fn bin(p: f32) -> usize {
+        Self::BINS.iter().take_while(|&&b| p >= b).count()
+    }
+    /// Calibrated acceptance of a depth-`d` draft with top-1 probability `p`.
+    pub fn acc(&self, d: usize, p: f32) -> f64 {
+        self.cal[d.min(2)][Self::bin(p)]
+    }
+    /// Current rate estimate (tokens/s; 0 until measured).
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+    /// A step emitted `tokens` in `dt` seconds (drafts + verify).
+    pub fn note_step(&mut self, tokens: usize, dt: f64) {
+        if dt <= 0.0 {
+            return;
+        }
+        let r = tokens as f64 / dt;
+        self.rate = if self.rate > 0.0 { 0.95 * self.rate + 0.05 * r } else { r };
+    }
+    /// Draft `d` (probability `p`) was verified: `hit` = accepted.
+    pub fn observe(&mut self, d: usize, p: f32, hit: bool) {
+        let c = &mut self.cal[d.min(2)][Self::bin(p)];
+        *c = 0.98 * *c + 0.02 * if hit { 1.0 } else { 0.0 };
+    }
+    /// New chain probability if a depth-`d` draft (probability `p`) joins the verify after chain probability
+    /// `chain`; None = leave it out. `b`: verify cost per extra row (s).
+    pub fn include(&self, d: usize, chain: f64, p: f32, b: f64) -> Option<f64> {
+        let a = self.acc(d, p);
+        if self.rate <= 0.0 || chain * a >= b * self.rate { Some(chain * a) } else { None }
+    }
+    /// Whether to draft one more token after an included depth-`d` draft (probability `p`) left chain probability
+    /// `chain`. `t_draft`: one draft (s).
+    pub fn more(&self, d: usize, chain: f64, p: f32, t_draft: f64, b: f64) -> bool {
+        self.rate <= 0.0 || chain * self.acc(d + 1, p) >= (t_draft + b) * self.rate
     }
 }
 
@@ -268,6 +338,15 @@ impl AdaptiveK {
         self.fit[2] += dt;
         self.fit[3] += x * x;
         self.fit[4] += x * dt;
+    }
+
+    /// Measured costs: (draft s, verify intercept a s, verify slope b s per extra row); None while unmeasured.
+    pub fn costs(&self) -> Option<(f64, f64, f64)> {
+        if self.fit[0] < Self::MEASURED_MIN || self.t_draft <= 0.0 {
+            return None;
+        }
+        let (a, b) = self.verify_model();
+        Some((self.t_draft, a, b))
     }
 
     fn verify_model(&self) -> (f64, f64) {
@@ -394,6 +473,9 @@ pub struct Generation {
     pub sampler: Sampler,
     pub cfg: SpecConfig,
     pub kctl: AdaptiveK,
+    pub gate: ConfGate,
+    /// false once the model reported no draft confidence
+    gate_ok: bool,
     pub stats: SpecStats,
     pen: PenaltyState,
     pending: u32,
@@ -479,7 +561,7 @@ impl Generation {
         let mut stats = SpecStats { forwards: 1, emitted: 1, ..Default::default() };
         stats.steps = 0;
         Ok((
-            Self { seq, sampler, cfg, kctl: AdaptiveK::default(), stats, pen, pending: t, hidden, vocab, n: prompt.len(), hinter, max_seq_len, rope_delta, hidden_fresh: true },
+            Self { seq, sampler, cfg, kctl: AdaptiveK::default(), gate: ConfGate::default(), gate_ok: true, stats, pen, pending: t, hidden, vocab, n: prompt.len(), hinter, max_seq_len, rope_delta, hidden_fresh: true },
             t,
         ))
     }
@@ -499,7 +581,7 @@ impl Generation {
         let hidden = hidden_row(&last.last_hidden, last.n_out - 1);
         let max_seq_len = lm.config().max_position_embeddings;
         let stats = SpecStats { forwards: 1, emitted: 1, ..Default::default() };
-        Ok((Self { seq, sampler, cfg, kctl: AdaptiveK::default(), stats, pen, pending: t, hidden, vocab, n: prompt.len(), hinter, max_seq_len, rope_delta: 0, hidden_fresh: true }, t))
+        Ok((Self { seq, sampler, cfg, kctl: AdaptiveK::default(), gate: ConfGate::default(), gate_ok: true, stats, pen, pending: t, hidden, vocab, n: prompt.len(), hinter, max_seq_len, rope_delta: 0, hidden_fresh: true }, t))
     }
 
     /// The last emitted token, not forwarded yet (the input of the next step).
@@ -576,13 +658,14 @@ impl Generation {
                 None => return self.plain_step(lm),
             }
         }
-        let k = self.kctl.choose(&self.cfg, max_k);
+        let gated = self.cfg.conf_gate && self.gate_ok && self.fast_greedy() && self.kctl.costs().is_some();
+        let k = if gated { max_k.min(self.cfg.max_k) } else { self.kctl.choose(&self.cfg, max_k) };
         if k == 0 {
             self.kctl.update(0, 0);
             return self.plain_step(lm);
         }
         if self.fast_greedy() {
-            return self.spec_step_argmax(lm, k);
+            return self.spec_step_argmax(lm, k, gated);
         }
         self.spec_step(lm, k)
     }
@@ -594,25 +677,44 @@ impl Generation {
     }
 
     /// `spec_step` for `fast_greedy` generations (same tokens: greedy acceptance of the longest matching prefix).
-    fn spec_step_argmax(&mut self, lm: &mut dyn SpecLm, k: usize) -> Result<Vec<u32>> {
+    fn spec_step_argmax(&mut self, lm: &mut dyn SpecLm, k: usize, gated: bool) -> Result<Vec<u32>> {
         let mut drafts: Vec<u32> = Vec::with_capacity(k);
+        let mut probs: Vec<f32> = Vec::with_capacity(k);
         let mut h = self.hidden;
         let mut tok = self.pending;
         let t0 = Instant::now();
-        for _ in 0..k {
-            let (d, nh) = lm.mtp_draft_argmax(self.seq, &h, tok)?;
+        let (t_draft, _, b) = self.kctl.costs().unwrap_or((0.0, 0.0, 0.0));
+        let mut chain = 1.0f64;
+        let mut ncalls = 0usize;
+        for d in 0..k {
+            let (dt, nh, p) = if gated { lm.mtp_draft_argmax_p(self.seq, &h, tok)? } else { let (x, y) = lm.mtp_draft_argmax(self.seq, &h, tok)?; (x, y, f32::NAN) };
             self.stats.mtp_calls += 1;
-            drafts.push(d);
-            tok = d;
+            ncalls += 1;
+            if gated && p.is_nan() {
+                self.gate_ok = false;
+            }
+            let gate_now = gated && !p.is_nan();
+            if gate_now {
+                match self.gate.include(d, chain, p, b) {
+                    Some(c) => chain = c,
+                    None => break, // this draft would not pay for its verify row
+                }
+            }
+            drafts.push(dt);
+            probs.push(p);
+            tok = dt;
             match nh {
                 Some(x) => h = x,
                 None if self.cfg.reuse_hidden_for_chain => {}
                 None => break,
             }
+            if gate_now && !self.gate.more(d, chain, p, t_draft, b) {
+                break;
+            }
         }
         let k = drafts.len();
-        if k > 0 {
-            self.kctl.note_draft(t0.elapsed().as_secs_f64() / k as f64);
+        if ncalls > 0 {
+            self.kctl.note_draft(t0.elapsed().as_secs_f64() / ncalls as f64);
         }
         if let Some(hinter) = self.hinter.as_mut() {
             let dq: Vec<(u32, f32)> = drafts.iter().map(|&d| (d, 1.0)).collect(); // greedy: q(d) = 1
@@ -640,6 +742,12 @@ impl Generation {
             lm.truncate(self.seq, keep)?;
         }
         self.kctl.note_verify(k + 1, t1.elapsed().as_secs_f64());
+        for (d, &p) in probs.iter().enumerate().take(accepted + 1) {
+            if !p.is_nan() {
+                self.gate.observe(d, p, d < accepted);
+            }
+        }
+        self.gate.note_step(emitted.len(), t0.elapsed().as_secs_f64());
         for &t in &emitted {
             self.pen.push(t);
         }

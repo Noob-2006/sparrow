@@ -477,3 +477,35 @@ MC_EXPORT void moe_core_argmax_rows(const float* x, int n, int ld, int rows, int
     if (rows <= 0) return;
     argmax_rows_kernel<<<rows, 1024, 0, s>>>(x, n, ld, out);
 }
+
+// Top-1 softmax probability of one row (draft confidence): out = 1 / sum_i exp(x_i - max). One block.
+__global__ void __launch_bounds__(1024) maxprob_kernel(const float* __restrict__ x, int n, float* __restrict__ out) {
+    __shared__ float sh[32];
+    float m = -INFINITY;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
+    m = warp_max(m);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    if (l == 0) sh[w] = m;
+    __syncthreads();
+    if (w == 0) {
+        float v = l < (int)(blockDim.x >> 5) ? sh[l] : -INFINITY;
+        v = warp_max(v);
+        if (l == 0) sh[0] = v;
+    }
+    __syncthreads();
+    m = sh[0];
+    __syncthreads();
+    float s = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s += __expf(x[i] - m);
+    s = warp_sum(s);
+    if (l == 0) sh[w] = s;
+    __syncthreads();
+    if (w == 0) {
+        float v = l < (int)(blockDim.x >> 5) ? sh[l] : 0.f;
+        v = warp_sum(v);
+        if (l == 0) *out = 1.f / v;
+    }
+}
+MC_EXPORT void moe_core_maxprob(const float* x, int n, float* out, cudaStream_t s) {
+    maxprob_kernel<<<1, 1024, 0, s>>>(x, n, out);
+}

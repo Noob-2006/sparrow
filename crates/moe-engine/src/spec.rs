@@ -69,6 +69,9 @@ pub struct GreedySpec {
     /// decayed least-squares sums for the verify-cost model t(T) = a + b (T - 1): [w, x, y, xx, xy]
     fit: [f64; 5],
     ema: f64,
+    /// round 4: confidence-gated drafts (adaptive mode, opt-in: `MOE_CONF_GATE=1`)
+    gate: moe_serve::ConfGate,
+    gated: bool,
     pub stats: GreedyStats,
 }
 
@@ -102,6 +105,8 @@ impl GreedySpec {
             measured: [false; 4],
             fit: [0.0; 5],
             ema: 0.1,
+            gate: moe_serve::ConfGate::default(),
+            gated: adaptive && std::env::var("MOE_CONF_GATE").is_ok_and(|v| v == "1"),
             stats: GreedyStats { forwards: 1, emitted: 1, ..Default::default() },
         };
         Ok((g, first))
@@ -190,30 +195,54 @@ impl GreedySpec {
     pub fn step(&mut self, eng: &mut MoeEngine, budget: usize) -> Result<Vec<u32>> {
         self.stats.steps += 1;
         let max_k = budget.saturating_sub(1).min(self.max_k);
-        let mut k = self.choose_k(max_k);
+        // gated: draft up to max_k, each draft decided from its confidence (needs a measured cost model first)
+        let gate_now = self.gated && self.fit[0] >= 6.0 && self.t_draft > 0.0;
+        let mut k = if gate_now { max_k } else { self.choose_k(max_k) };
         if std::env::var_os("MOE_SPEC_DEBUG").is_some() {
             let (a, b) = self.verify_model();
             eprintln!("[spec] step {} k {k} a {:.2} b {:.2} td {:.2} alpha {:.2} {:.2} {:.2}", self.stats.steps, a * 1e3, b * 1e3, self.t_draft * 1e3, self.alpha[0], self.alpha[1], self.alpha[2]);
         }
         // 1. draft chain (falls back to a plain step if the MTP cache is not usable)
         let mut drafts = Vec::with_capacity(k);
+        let probe = std::env::var_os("MOE_SPEC_PROBE").is_some();
+        let mut probs: Vec<f32> = Vec::new();
+        if probe || gate_now {
+            eng.model.set_want_draft_p(true);
+        }
+        let ts = Instant::now();
         if k > 0 {
             let t0 = Instant::now();
             let mut h = self.hidden;
             let mut tok = self.pending;
-            for _ in 0..k {
+            let (_, b) = self.verify_model();
+            let mut chain = 1.0f64;
+            let mut calls = 0usize;
+            for d in 0..k {
                 match eng.mtp_draft_argmax(self.seq, &h, tok) {
-                    Ok((d, nh)) => {
-                        drafts.push(d);
+                    Ok((dt, nh)) => {
+                        calls += 1;
+                        let p = eng.model.last_draft_p();
+                        let g = gate_now && !p.is_nan();
+                        if g {
+                            match self.gate.include(d, chain, p, b) {
+                                Some(c) => chain = c,
+                                None => break,
+                            }
+                        }
+                        probs.push(p);
+                        drafts.push(dt);
                         h = nh;
-                        tok = d;
+                        tok = dt;
+                        if g && !self.gate.more(d, chain, p, self.t_draft, b) {
+                            break;
+                        }
                     }
                     Err(_) => break,
                 }
             }
             let dt = t0.elapsed().as_secs_f64();
-            if !drafts.is_empty() {
-                let per = dt / drafts.len() as f64;
+            if calls > 0 {
+                let per = dt / calls as f64;
                 self.t_draft = if self.t_draft > 0.0 { (1.0 - self.ema) * self.t_draft + self.ema * per } else { per };
                 self.stats.draft_s += dt;
             }
@@ -234,11 +263,20 @@ impl GreedySpec {
             accepted += 1;
         }
         let emitted: Vec<u32> = am[..=accepted].to_vec();
+        if probe {
+            eprintln!("[probe] {} {} {:?}", k, accepted, probs);
+        }
+        for (d, &p) in probs.iter().enumerate().take(accepted + 1) {
+            if !p.is_nan() {
+                self.gate.observe(d, p, d < accepted);
+            }
+        }
         // 4. rollback
         if accepted < k {
             eng.truncate(self.seq, n0 + 1 + accepted)?;
         }
         self.note_verify(k + 1, t0.elapsed().as_secs_f64());
+        self.gate.note_step(emitted.len(), ts.elapsed().as_secs_f64());
         self.hidden = row(&hid, accepted);
         self.pending = *emitted.last().unwrap();
         // depths not evaluated this step relax toward their long-run acceptance: otherwise a short run of misses

@@ -19,5 +19,5 @@ pub mod vision;
 
 pub use engine::{EngineConfig, EngineHandle, FinishReason, GenEvent, GenRequest};
 pub use sampler::{GenerationConfig, Sampler, SamplingParams};
-pub use spec::{Generation, PlainLm, SpecConfig, SpecLm};
+pub use spec::{ConfGate, Generation, PlainLm, SpecConfig, SpecLm};
 pub use tokenizer::{ByteCodec, HfCodec, TextCodec};
