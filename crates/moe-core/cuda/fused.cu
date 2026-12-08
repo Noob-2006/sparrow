@@ -317,3 +317,33 @@ MC_EXPORT void moe_core_hc_inject_norm(float* X, const float* y_f, const bf16* y
     hc_inject_norm_kernel<<<dim3(T, S), 256, 0, s>>>(X, y_f, y_b, ldy, shared, ldsh, sg, ldsg, raw, ldr, H, S, nw, eps,
                                                       xn);
 }
+
+// Gated RMSNorm rows (warp per row of D, same arithmetic and reduction order as gemv_multi's GATED_NORM prologue),
+// computed once into a bf16 buffer so the following GEMV runs without a per-block prologue.
+__global__ void __launch_bounds__(256) gated_norm_warp_kernel(const float* __restrict__ a, const float* __restrict__ b,
+                                                              int nrows, int D, const bf16* __restrict__ w, float eps,
+                                                              int act_sigmoid, bf16* __restrict__ out) {
+    const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (r >= nrows) return;
+    const float* xa = a + (size_t)r * D;
+    const float* zb = b + (size_t)r * D;
+    float ss = 0.f;
+    for (int d = lane; d < D; d += 32) {
+        float v = round_bf(xa[d]);
+        ss += v * v;
+    }
+    ss = warp_sum(ss);
+    const float rs = rsqrtf(ss / (float)D + eps);
+    for (int d = lane; d < D; d += 32) {
+        float n = round_bf(round_bf(xa[d]) * rs);
+        float v = round_bf(bf2f(w[d]) * n);
+        float g = round_bf(zb[d]);
+        out[(size_t)r * D + d] = f2bf(v * (act_sigmoid ? sigmoid_f(g) : silu_f(g)));
+    }
+}
+MC_EXPORT void moe_core_gated_norm_warp(const float* x, const float* z, int nrows, int D, const bf16* w, float eps,
+                                        int act_sigmoid, bf16* out, cudaStream_t s) {
+    if (nrows <= 0) return;
+    gated_norm_warp_kernel<<<cdiv(nrows, 8), 256, 0, s>>>(x, z, nrows, D, w, eps, act_sigmoid, out);
+}

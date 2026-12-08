@@ -3,8 +3,9 @@
 //! Same algorithm as M6's `moe_serve::spec::Generation` for temperature 0, but
 //! * drafts and verify use device-side argmax (`mtp_draft_argmax`, `forward_argmax`): 4 bytes per row to the
 //!   host instead of 1 MB of logits and a host softmax per row;
-//! * the adaptive controller uses **measured** wall times: an EMA of the draft time and of the verify time per
-//!   verify length T = k+1 (T = 1 is a plain step), and EMAs of the conditional acceptance per depth. It picks
+//! * the adaptive controller uses **measured** wall times: an EMA of the draft time, a decayed least-squares
+//!   verify-cost model t(T) = a + b (T - 1) over every verify of length T = k+1 (T = 1 is a plain step), and EMAs
+//!   of the conditional acceptance per depth. It picks
 //!   the k (0..=max_k) that maximises expected tokens per second. Depths that are not used are re-measured
 //!   every `explore_every` steps, so a k that starts paying (e.g. on repetitive text) is found again.
 use crate::engine::MoeEngine;
@@ -65,6 +66,8 @@ pub struct GreedySpec {
     t_draft: f64,
     t_verify: [f64; 4],
     measured: [bool; 4],
+    /// decayed least-squares sums for the verify-cost model t(T) = a + b (T - 1): [w, x, y, xx, xy]
+    fit: [f64; 5],
     ema: f64,
     pub stats: GreedyStats,
 }
@@ -89,13 +92,14 @@ impl GreedySpec {
             seq,
             max_k: max_k.min(3),
             adaptive,
-            explore_every: 32,
+            explore_every: 64,
             pending: first,
             hidden: row(&out.last_hidden, out.n_out - 1),
             alpha: [0.75, 0.64, 0.62],
             t_draft: 0.0,
             t_verify: [0.0; 4],
             measured: [false; 4],
+            fit: [0.0; 5],
             ema: 0.1,
             stats: GreedyStats { forwards: 1, emitted: 1, ..Default::default() },
         };
@@ -116,15 +120,9 @@ impl GreedySpec {
         if max_k > 0 && s % self.explore_every == self.explore_every - 1 {
             return 1 + ((s / self.explore_every) as usize % max_k);
         }
-        let t1 = if self.measured[0] { self.t_verify[0] } else { 0.02 };
-        let tv = |t: usize| -> f64 {
-            if self.measured[t - 1] {
-                self.t_verify[t - 1]
-            } else {
-                // prior: a verify of T tokens costs ~(1 + 0.27 (T-1)) plain steps
-                t1 * (1.0 + 0.27 * (t - 1) as f64)
-            }
-        };
+        let (a, b) = self.verify_model();
+        let t1 = a;
+        let tv = |t: usize| -> f64 { a + b * (t - 1) as f64 };
         let td = if self.t_draft > 0.0 { self.t_draft } else { 0.12 * t1 };
         let mut best = (0usize, 1.0 / tv(1));
         let mut expected = 1.0;
@@ -140,8 +138,47 @@ impl GreedySpec {
         best.0
     }
 
+    /// Verify cost model t(T) = a + b (T - 1) from a decayed least-squares fit over every verify (all T share the
+    /// intercept, so the depth chosen most of the time keeps the model current; per-T EMAs of rarely explored depths
+    /// went stale, e.g. a cold-cache T=1 sample above the T=4 cost). Slope prior 0.25 a until two depths are seen.
+    fn verify_model(&self) -> (f64, f64) {
+        let [w, x, y, xx, xy] = self.fit;
+        if w <= 0.0 {
+            return (0.02, 0.005);
+        }
+        let den = w * xx - x * x;
+        let mean_y = y / w;
+        let b = if den > 1e-6 * w * w { (w * xy - x * y) / den } else { f64::NAN };
+        let (a, b) = if b.is_finite() { ((y - b * x) / w, b) } else { let a = mean_y / (1.0 + 0.25 * x / w); (a, 0.25 * a) };
+        let a = a.max(1e-4);
+        (a, b.clamp(0.05 * a, 0.4 * a))
+    }
+
     fn note_verify(&mut self, t: usize, dt: f64) {
         let i = t - 1;
+        let xv = i as f64;
+        // winsorize against the current model: one slow verify (a burst of CPU-miss waits) must not swing the slope
+        let dtf = if self.fit[0] > 4.0 {
+            let (a, b) = self.verify_model();
+            let pred = a + b * xv;
+            dt.clamp(0.7 * pred, 1.3 * pred)
+        } else {
+            dt
+        };
+        let dt_raw = dt;
+        let dt = dtf;
+        // the first verify of each length captures its CUDA graph (and runs cold): keep it out of the model
+        if self.measured[i] {
+            for v in self.fit.iter_mut() {
+                *v *= 0.97;
+            }
+            self.fit[0] += 1.0;
+            self.fit[1] += xv;
+            self.fit[2] += dt;
+            self.fit[3] += xv * xv;
+            self.fit[4] += xv * dt;
+        }
+        let dt = dt_raw;
         self.t_verify[i] = if self.measured[i] { (1.0 - self.ema) * self.t_verify[i] + self.ema * dt } else { dt };
         self.measured[i] = true;
         self.stats.verify_s[i] += dt;
@@ -153,6 +190,10 @@ impl GreedySpec {
         self.stats.steps += 1;
         let max_k = budget.saturating_sub(1).min(self.max_k);
         let mut k = self.choose_k(max_k);
+        if std::env::var_os("MOE_SPEC_DEBUG").is_some() {
+            let (a, b) = self.verify_model();
+            eprintln!("[spec] step {} k {k} a {:.2} b {:.2} td {:.2} alpha {:.2} {:.2} {:.2}", self.stats.steps, a * 1e3, b * 1e3, self.t_draft * 1e3, self.alpha[0], self.alpha[1], self.alpha[2]);
+        }
         // 1. draft chain (falls back to a plain step if the MTP cache is not usable)
         let mut drafts = Vec::with_capacity(k);
         if k > 0 {
@@ -199,13 +240,21 @@ impl GreedySpec {
         self.note_verify(k + 1, t0.elapsed().as_secs_f64());
         self.hidden = row(&hid, accepted);
         self.pending = *emitted.last().unwrap();
+        // depths not evaluated this step relax toward their long-run acceptance: otherwise a short run of misses
+        // parks the controller at a smaller k (k = 0 never updates alpha) until the next exploration
+        for d in k..3 {
+            let n = self.stats.drafted_at[d];
+            let mean = if n >= 8 { self.stats.accepted_at[d] as f64 / n as f64 } else { [0.75, 0.64, 0.62][d] };
+            self.alpha[d] += 0.1 * (mean - self.alpha[d]);
+        }
         for d in 0..k {
             self.stats.drafted_at[d] += 1;
             let hit = d < accepted;
             if hit {
                 self.stats.accepted_at[d] += 1;
             }
-            self.alpha[d] = (1.0 - self.ema) * self.alpha[d] + self.ema * if hit { 1.0 } else { 0.0 };
+            // slow acceptance EMA: misses are barely autocorrelated, a fast EMA chased noise into k = 0 stretches
+            self.alpha[d] = 0.97 * self.alpha[d] + 0.03 * if hit { 1.0 } else { 0.0 };
             if !hit {
                 break; // deeper depths were not evaluated conditionally
             }

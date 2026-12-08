@@ -278,6 +278,13 @@ pub fn group_norm_f32_to_bf16(x: DevPtr, t: usize, groups: usize, d: usize, w: D
 }
 
 /// `sigmoid_gate`: gate activation (config `output_gate_type` or `hidden_act`): true = sigmoid, false = silu.
+/// `gated_rmsnorm` with a warp per row (the arithmetic of gemv_multi's gated-norm prologue, bit-identical to it).
+pub fn gated_norm_warp(x: DevPtr, z: DevPtr, nrows: usize, d: usize, w: DevPtr, eps: f32, sigmoid_gate: bool, out: DevPtr, s: &Stream) -> Result<()> {
+    unsafe { ffi::moe_core_gated_norm_warp(cp(x), cp(z), nrows as i32, d as i32, cp(w), eps, sigmoid_gate as i32, p(out), s.raw()) };
+    last_error("gated_norm_warp")?;
+    Ok(())
+}
+
 pub fn gated_rmsnorm(x: DevPtr, z: DevPtr, nrows: usize, d: usize, w: DevPtr, eps: f32, sigmoid_gate: bool, out: DevPtr, s: &Stream) -> Result<()> {
     unsafe { ffi::moe_core_gated_rmsnorm(cp(x), cp(z), nrows as i32, d as i32, cp(w), eps, sigmoid_gate as i32, p(out), s.raw()) };
     last_error("gated_rmsnorm")?;

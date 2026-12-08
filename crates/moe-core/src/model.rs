@@ -768,18 +768,20 @@ impl Engine {
             s,
         )?;
         }
-        if self.opts.fused
-            && t <= 8
-            && gpu::gemv_multi(
+        if self.opts.fused && t <= 8 {
+            // gated norm once (warp per row, same arithmetic as the gemv_multi prologue), then a plain GEMV: the
+            // prologue variant recomputed the T x value_dim norm in every one of its 256 blocks
+            gpu::gated_norm_warp(ws.core.ptr(), ws.z.ptr(), t * d.nv, d.dv, w.norm.ptr(), d.eps, d.gate_sigmoid, ws.normed.ptr(), s)?;
+            if gpu::gemv_multi(
                 &[gpu::Seg { w: w.out_proj.lin(), y: ws.blk_b.ptr(), ldy: d.h, bf16_out: true }],
-                None,
-                0,
+                Some(ws.normed.ptr()),
+                d.value_dim,
                 t,
-                gpu::Pro::GatedNorm { core: ws.core.ptr(), z: ws.z.ptr(), ld: d.value_dim, w: w.norm.ptr(), d: d.dv, eps: d.eps, sigmoid: d.gate_sigmoid },
+                gpu::Pro::None,
                 s,
-            )?
-        {
-            return Ok(());
+            )? {
+                return Ok(());
+            }
         }
         gpu::gated_rmsnorm(ws.core.ptr(), ws.z.ptr(), t * d.nv, d.dv, w.norm.ptr(), d.eps, d.gate_sigmoid, ws.normed.ptr(), s)?;
         gpu::linear(&w.out_proj.lin(), ws.normed.ptr(), d.value_dim, ws.proj.ptr(), d.h, t, false, s)?;

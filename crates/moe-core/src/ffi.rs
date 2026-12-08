@@ -207,6 +207,7 @@ unsafe extern "C" {
         s: cudaStream_t,
     );
     pub fn moe_core_gated_rmsnorm(x: *const f32, z: *const f32, nrows: i32, d: i32, w: *const Bf, eps: f32, act_sigmoid: i32, out: *mut Bf, s: cudaStream_t);
+    pub fn moe_core_gated_norm_warp(x: *const f32, z: *const f32, nrows: i32, d: i32, w: *const Bf, eps: f32, act_sigmoid: i32, out: *mut Bf, s: cudaStream_t);
     pub fn moe_core_silu_mul(g: *const f32, ldg: i32, u: *const f32, ldu: i32, n: i32, t: i32, out: *mut Bf, ldo: i32, s: cudaStream_t);
     pub fn moe_core_f32_to_bf16(inp: *const f32, ldi: i32, n: i32, t: i32, out: *mut Bf, ldo: i32, s: cudaStream_t);
     pub fn moe_core_bf16_to_f32(inp: *const Bf, n: i32, out: *mut f32, s: cudaStream_t);
