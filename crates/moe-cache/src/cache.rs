@@ -689,6 +689,62 @@ impl GpuExpertCache {
         Ok(n)
     }
 
+    /// Round 7: lend up to `n` slots to an outside user (prefill expert staging): free slots first, then the
+    /// lowest-LFU evictable residents (position protection ignored). Lent slots are out of the free list and
+    /// the table until `return_slots`. Call only while no device dispatch can still read the table entries of
+    /// the victims (the caller synchronizes the device first).
+    /// `keep_from_layer`: experts of this layer and above are never taken (the MTP layer: its prefill pass runs
+    /// last and should find the same residents as without lending).
+    pub fn lend_slots(&self, n: usize, keep_from_layer: usize) -> (Vec<usize>, Vec<ExpertId>) {
+        let mut guard = lock(&self.shared);
+        let g = &mut *guard;
+        let mut out = Vec::with_capacity(n);
+        let mut evicted = Vec::new();
+        // keep a working set: never lend more than half the slots
+        let cap = g.table.capacity() / 2;
+        let n = n.min(cap);
+        if g.dev.is_some() {
+            g.reclaim_drained();
+        }
+        while out.len() < n {
+            if let Some(i) = g.table.pop_free() {
+                out.push(i);
+                continue;
+            }
+            if let Some(dt) = g.dev.as_mut() {
+                if let Some((i, _)) = dt.dfree.pop() {
+                    out.push(i);
+                    continue;
+                }
+            }
+            let Some(i) = g.table.victim(&g.lfu, Pos::MAX, None, |s| s.id.is_some_and(|id| (id.layer as usize) < keep_from_layer) && slot_evictable(s)) else { break };
+            let old = g.table.evict(i);
+            g.table.slots[i].payload = GpuSlot::default();
+            g.stats.evictions += 1;
+            if let Some(dt) = g.dev.as_mut() {
+                if let Some(old) = old {
+                    dt.set(old, -1);
+                }
+                dt.unpublished.retain(|(s, _)| *s != i);
+            }
+            evicted.extend(old);
+            out.push(i);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        (out, evicted)
+    }
+
+    /// Give back slots from `lend_slots` (empty: the caller overwrote them).
+    pub fn return_slots(&self, slots: &[usize]) {
+        let mut g = lock(&self.shared);
+        for &i in slots {
+            g.table.slots[i].payload = GpuSlot::default();
+            g.table.release(i);
+        }
+        drop(g);
+        self.shared.cv.notify_all();
+    }
+
     pub fn unpin_all(&mut self) {
         let mut g = lock(&self.shared);
         for s in g.table.slots.iter_mut() {

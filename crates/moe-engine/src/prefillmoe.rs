@@ -11,7 +11,11 @@
 //! * Staged experts are not inserted into the cache (the decode-tuned hot set stays intact); instead the most
 //!   used ones are given to the cache as prefetch hints (`warm_per_layer`).
 //! * The staging pool is allocated at the first call (after the rest of the engine has its VRAM), sized
-//!   `min(staging_slots, free VRAM - margin)`.
+//!   `min(staging_slots, free VRAM - margin)`. Round 7: when that is short (VRAM is full at 256K, so pre-staging
+//!   never ran), the rest is borrowed from the expert cache (lowest-LFU slots, MTP layer excluded) and given back,
+//!   with the evicted experts reloaded, at the first decode step (`release_stage`). 256K prefill 149 s -> 122 s.
+//! * Row order: residents first, then the others ascending, whatever was pre-staged (bit-identical to no
+//!   pre-staging; before round 7 pre-staged experts went first in copy order, which changed the scatter-add order).
 //! * Activations are quantized per (row, 128 columns) to FP8 (W8A8 block scheme of FP8 checkpoints).
 use crate::adapters::SharedCache;
 use anyhow::{Result, bail};
@@ -48,8 +52,15 @@ struct PreStaged {
 struct Group {
     silu: (usize, usize),
     scat: (usize, usize),
-    /// pre-stage batch whose copy the compute stream waits on
-    wait: Option<usize>,
+}
+
+/// where a routed expert's weights come from
+enum Src {
+    Res(ExpertDev),
+    /// pre-stage slot
+    Pre(usize),
+    /// on-demand ring
+    Stream,
 }
 
 pub struct PrefillMoe {
@@ -69,6 +80,16 @@ pub struct PrefillMoe {
     want_slots: usize,
     copy: Stream,
     stage: Option<DeviceBuffer>,
+    /// round 7: expert-cache slots borrowed for the pre-stage pool (VRAM is full at 256K), and the device
+    /// address of every staging slot (borrowed first, then the own buffer)
+    lent: Vec<usize>,
+    /// experts the lent slots held: loaded back when the slots are returned (decode keeps its resident set)
+    lent_ids: Vec<ExpertId>,
+    slot_ptrs: Vec<DevPtr>,
+    /// borrow cache slots when free VRAM cannot hold `staging_slots` (MOE_PF_LEND=0: off)
+    pub lend: bool,
+    /// row order as before round 7 (residents first; MOE_PF_ORDER=canonical: ascending ids, cache-state independent)
+    pub legacy_order: bool,
     pre_cap: usize,
     groups: usize,
     ready: Vec<Event>,
@@ -117,6 +138,11 @@ impl PrefillMoe {
             want_slots: staging_slots.max(2 * batch),
             copy: Stream::new()?,
             stage: None,
+            lent: Vec::new(),
+            lent_ids: Vec::new(),
+            slot_ptrs: Vec::new(),
+            lend: std::env::var("MOE_PF_LEND").map(|v| v != "0").unwrap_or(true),
+            legacy_order: !std::env::var("MOE_PF_ORDER").is_ok_and(|v| v == "canonical"),
             pre_cap: 0,
             groups: 2,
             ready: Vec::new(),
@@ -149,6 +175,22 @@ impl PrefillMoe {
         self.copy.synchronize()?;
         moe_api::cuda::device_synchronize()?;
         self.stage = None;
+        if !self.lent.is_empty() {
+            let mut c = self.cache.0.lock();
+            c.return_slots(&self.lent);
+            self.lent.clear();
+            // reload the evicted experts (most valuable first) unless prefill warming brought them back
+            for &id in self.lent_ids.iter().rev() {
+                if !c.is_resident(id) {
+                    c.fetch_now(id, &self.copy)?;
+                }
+            }
+            drop(c);
+            self.lent_ids.clear();
+            self.copy.synchronize()?;
+            moe_api::cuda::device_synchronize()?;
+        }
+        self.slot_ptrs.clear();
         self.pre = None;
         self.pre_cap = 0;
         self.ready.clear();
@@ -174,8 +216,25 @@ impl PrefillMoe {
         let (free, _) = moe_api::cuda::mem_info()?;
         let ring = self.groups * self.batch;
         let fit = free.saturating_sub(self.margin_bytes) / self.lay.total;
-        let slots = self.want_slots.min(fit).max(ring);
-        self.stage = Some(DeviceBuffer::new(slots * self.lay.total)?);
+        let own = self.want_slots.min(fit).max(ring);
+        self.stage = Some(DeviceBuffer::new(own * self.lay.total)?);
+        if self.lend && self.prestage && own < self.want_slots {
+            // no device dispatch may still read the victims' table entries
+            moe_api::cuda::device_synchronize()?;
+            (self.lent, self.lent_ids) = self.cache.0.lock().lend_slots(self.want_slots - own, self.num_main);
+        }
+        self.slot_ptrs.clear();
+        {
+            let c = self.cache.0.lock();
+            for &i in &self.lent {
+                self.slot_ptrs.push(c.slot_ptr(i));
+            }
+        }
+        let base = self.stage.as_ref().unwrap().ptr();
+        for i in 0..own {
+            self.slot_ptrs.push(base.offset(i * self.lay.total));
+        }
+        let slots = self.slot_ptrs.len();
         self.pre_cap = if self.prestage { slots - ring } else { 0 };
         for _ in 0..self.groups {
             self.ready.push(Event::new()?);
@@ -186,11 +245,14 @@ impl PrefillMoe {
             self.pre_ready.push(Event::new()?);
         }
         self.stats.staging_slots = slots as u64;
+        if std::env::var_os("MOE_PF_DEBUG").is_some() {
+            eprintln!("[pf] staging: free {:.0} MB, margin {:.0} MB, slots {slots} ({} lent from the cache, pre-stage {}, ring {ring})", free as f64 / 1e6, self.margin_bytes as f64 / 1e6, self.lent.len(), self.pre_cap);
+        }
         Ok(())
     }
 
     fn slot_ptr(&self, slot: usize) -> DevPtr {
-        self.stage.as_ref().unwrap().ptr().offset(slot * self.lay.total)
+        self.slot_ptrs[slot]
     }
 
     fn sets_of(&self, base: DevPtr) -> (G8Set, G8Set) {
@@ -230,9 +292,15 @@ impl PrefillMoe {
             }
             self.stats.prestage_wasted += p.experts.iter().filter(|&&e| count[e] == 0).count() as u64;
         }
-        let mut resident: Vec<(usize, ExpertDev)> = Vec::new();
-        let mut prestaged: Vec<(usize, usize)> = Vec::new();
-        let mut streamed: Vec<usize> = Vec::new();
+        // Round 7: row / launch order. The scatter-add order fixes the output bits, and FP8 re-quantization turns
+        // any reordering into visible drift. Default: the order before round 7 (all residents in one group, then
+        // every other expert ascending, `batch` per group, whether pre-staged or streamed), so pre-staging does not
+        // change any bit. MOE_PF_ORDER=canonical: every routed expert ascending, `batch` per group, which makes the
+        // prefill independent of the cache state (cache size, borrowed slots, prefetch timing). Note: the cache
+        // state changes the outputs anyway (base binary, --vram-cache-gb 7.0 vs default: spec ids differ).
+        let legacy = self.legacy_order;
+        // (expert, source)
+        let mut items: Vec<(usize, Src)> = Vec::new();
         let mut res_ids: Vec<ExpertId> = Vec::new();
         {
             let mut c = self.cache.0.lock();
@@ -244,30 +312,47 @@ impl PrefillMoe {
                 if count[e] == 0 {
                     continue;
                 }
-                if pre_slot[e] != usize::MAX {
-                    prestaged.push((e, pre_slot[e]));
-                    continue;
-                }
                 let id = ExpertId::new(layer, e);
                 match c.get(id) {
                     Some(r) => {
                         if let Some(ev) = &r.ready {
                             stream.wait(ev)?;
                         }
-                        resident.push((e, r.dev));
+                        items.push((e, Src::Res(r.dev)));
                         res_ids.push(id);
                     }
-                    None => streamed.push(e),
+                    None if pre_slot[e] != usize::MAX => items.push((e, Src::Pre(pre_slot[e]))),
+                    None => items.push((e, Src::Stream)),
                 }
             }
         }
-        if !streamed.is_empty() && self.store.host_contiguous(ExpertId::new(layer, streamed[0])).is_none() {
-            bail!("prefill MoE: the expert store has no pinned host records (use --store pinned)");
+        let n_res = res_ids.len();
+        let n_pre = items.iter().filter(|x| matches!(x.1, Src::Pre(_))).count();
+        let n_str = items.len() - n_res - n_pre;
+        if legacy {
+            // stable: residents first, each part ascending
+            items.sort_by_key(|x| !matches!(x.1, Src::Res(_)));
         }
-        // pre-staged experts in slot order (grouped by their copy batch)
-        prestaged.sort_by_key(|p| p.1);
-        // row order: resident, pre-staged, streamed
-        let order: Vec<usize> = resident.iter().map(|r| r.0).chain(prestaged.iter().map(|p| p.0)).chain(streamed.iter().copied()).collect();
+        if let Some(&(e, _)) = items.iter().find(|x| matches!(x.1, Src::Stream)) {
+            if self.store.host_contiguous(ExpertId::new(layer, e)).is_none() {
+                bail!("prefill MoE: the expert store has no pinned host records (use --store pinned)");
+            }
+        }
+        // group ranges over `items`
+        let mut granges: Vec<std::ops::Range<usize>> = Vec::new();
+        {
+            let mut i = 0;
+            if legacy && n_res > 0 {
+                granges.push(0..n_res);
+                i = n_res;
+            }
+            while i < items.len() {
+                let j = (i + self.batch).min(items.len());
+                granges.push(i..j);
+                i = j;
+            }
+        }
+        let order: Vec<usize> = items.iter().map(|x| x.0).collect();
         let mut off = vec![0usize; ne];
         let mut acc = 0;
         for &e in &order {
@@ -289,35 +374,48 @@ impl PrefillMoe {
                 }
             }
         }
-        // ---- weight sets + tile tables
-        let mut sets: Vec<G8Set> = resident.iter().map(|(_, d)| G8Set { w0: d.gate.data.as_ptr(), s0: d.gate.scale_inv.as_ptr(), w1: d.up.data.as_ptr(), s1: d.up.scale_inv.as_ptr() }).collect();
-        let mut down_sets: Vec<G8Set> = resident.iter().map(|(_, d)| G8Set { w0: d.down.data.as_ptr(), s0: d.down.scale_inv.as_ptr(), w1: std::ptr::null(), s1: std::ptr::null() }).collect();
-        for &(_, s) in &prestaged {
-            let (a, b) = self.sets_of(self.slot_ptr(s));
-            sets.push(a);
-            down_sets.push(b);
+        // a group with streamed members gets the next ring slot group (member j -> ring slot j of it)
+        let mut ring_of: Vec<Option<usize>> = vec![None; granges.len()];
+        {
+            let mut rg = 0;
+            for (gi, r) in granges.iter().enumerate() {
+                if items[r.clone()].iter().any(|x| matches!(x.1, Src::Stream)) {
+                    ring_of[gi] = Some(rg);
+                    rg += 1;
+                }
+            }
         }
-        let nbatches = streamed.len().div_ceil(self.batch);
-        for i in 0..streamed.len() {
-            let (b, j) = (i / self.batch, i % self.batch);
-            let (a, d) = self.sets_of(self.slot_ptr(ring0 + (b % self.groups) * self.batch + j));
-            sets.push(a);
-            down_sets.push(d);
+        // ---- weight sets + tile tables
+        let mut sets: Vec<G8Set> = Vec::with_capacity(items.len());
+        let mut down_sets: Vec<G8Set> = Vec::with_capacity(items.len());
+        for (gi, r) in granges.iter().enumerate() {
+            for i in r.clone() {
+                let (a, d) = match &items[i].1 {
+                    Src::Res(d) => (
+                        G8Set { w0: d.gate.data.as_ptr(), s0: d.gate.scale_inv.as_ptr(), w1: d.up.data.as_ptr(), s1: d.up.scale_inv.as_ptr() },
+                        G8Set { w0: d.down.data.as_ptr(), s0: d.down.scale_inv.as_ptr(), w1: std::ptr::null(), s1: std::ptr::null() },
+                    ),
+                    Src::Pre(ps) => self.sets_of(self.slot_ptr(*ps)),
+                    Src::Stream => self.sets_of(self.slot_ptr(ring0 + (ring_of[gi].unwrap() % self.groups) * self.batch + (i - r.start))),
+                };
+                sets.push(a);
+                down_sets.push(d);
+            }
         }
         let (bm_s, bm_d) = (gpu::g8_bm(ffi::G8_SILU_Q), gpu::g8_bm(ffi::G8_SCATTER));
         let mut tiles: Vec<G8Tile> = Vec::new();
         let mut groups: Vec<Group> = Vec::new();
-        let push_group = |experts: std::ops::Range<usize>, wait: Option<usize>, tiles: &mut Vec<G8Tile>| {
-            let mut g = Group { silu: (0, 0), scat: (0, 0), wait };
+        for r in &granges {
+            let mut g = Group { silu: (0, 0), scat: (0, 0) };
             for (bm, which) in [(bm_s, 0), (bm_d, 1)] {
                 let start = tiles.len();
-                for si in experts.clone() {
+                for si in r.clone() {
                     let e = order[si];
-                    let mut r = 0;
-                    while r < count[e] {
-                        let rows = (count[e] - r).min(bm);
-                        tiles.push(G8Tile { row0: (off[e] + r) as i32, rows: rows as i32, set: si as i32, pad: 0 });
-                        r += rows;
+                    let mut rr = 0;
+                    while rr < count[e] {
+                        let rows = (count[e] - rr).min(bm);
+                        tiles.push(G8Tile { row0: (off[e] + rr) as i32, rows: rows as i32, set: si as i32, pad: 0 });
+                        rr += rows;
                     }
                 }
                 if which == 0 {
@@ -326,29 +424,7 @@ impl PrefillMoe {
                     g.scat = (start, tiles.len() - start);
                 }
             }
-            g
-        };
-        if !resident.is_empty() {
-            groups.push(push_group(0..resident.len(), None, &mut tiles));
-        }
-        {
-            // one group per pre-stage copy batch
-            let a = resident.len();
-            let mut i = 0;
-            while i < prestaged.len() {
-                let b = prestaged[i].1 / self.batch;
-                let mut j = i;
-                while j < prestaged.len() && prestaged[j].1 / self.batch == b {
-                    j += 1;
-                }
-                groups.push(push_group(a + i..a + j, Some(b), &mut tiles));
-                i = j;
-            }
-        }
-        let n_first = groups.len();
-        for b in 0..nbatches {
-            let a = resident.len() + prestaged.len() + b * self.batch;
-            groups.push(push_group(a..(a + self.batch).min(order.len()), None, &mut tiles));
+            groups.push(g);
         }
         // ---- meta upload: [perm][wt][sets][down_sets][tiles]
         let setb = std::mem::size_of::<G8Set>();
@@ -422,32 +498,39 @@ impl PrefillMoe {
             };
             gpu::gemm8(&d, g.scat.1, s)
         };
-        // resident and pre-staged groups
-        for g in &groups[..n_first] {
-            if let Some(b) = g.wait {
-                stream.wait(&self.pre_ready[b])?;
-            }
-            launch(g, stream)?;
-        }
-        // on-demand groups: the copy stream fills ring slot groups, compute waits per group
-        for b in 0..nbatches {
-            let sg = b % self.groups;
-            if self.free_used[sg] {
-                self.copy.wait(&self.free[sg])?;
-            }
-            for j in 0..self.batch {
-                let i = b * self.batch + j;
-                if i >= streamed.len() {
-                    break;
+        // groups in order: wait for the pre-stage batches of pre-staged members; streamed members are copied into
+        // a ring slot group by the copy stream (behind this layer's pre-stage copies)
+        for (gi, r) in granges.iter().enumerate() {
+            let m = &items[r.clone()];
+            let mut waited: Vec<usize> = Vec::new();
+            for x in m {
+                if let Src::Pre(ps) = x.1 {
+                    let b = ps / self.batch;
+                    if !waited.contains(&b) {
+                        stream.wait(&self.pre_ready[b])?;
+                        waited.push(b);
+                    }
                 }
-                let src = self.store.host_contiguous(ExpertId::new(layer, streamed[i])).unwrap();
-                memcpy_h2d(self.slot_ptr(ring0 + sg * self.batch + j), src, self.lay.total, &self.copy)?;
             }
-            self.ready[sg].record(&self.copy)?;
-            stream.wait(&self.ready[sg])?;
-            launch(&groups[n_first + b], stream)?;
-            self.free[sg].record(stream)?;
-            self.free_used[sg] = true;
+            let sg = ring_of[gi].map(|q| q % self.groups);
+            if let Some(sg) = sg {
+                if self.free_used[sg] {
+                    self.copy.wait(&self.free[sg])?;
+                }
+                for (j, x) in m.iter().enumerate() {
+                    if matches!(x.1, Src::Stream) {
+                        let src = self.store.host_contiguous(ExpertId::new(layer, x.0)).unwrap();
+                        memcpy_h2d(self.slot_ptr(ring0 + sg * self.batch + j), src, self.lay.total, &self.copy)?;
+                    }
+                }
+                self.ready[sg].record(&self.copy)?;
+                stream.wait(&self.ready[sg])?;
+            }
+            launch(&groups[gi], stream)?;
+            if let Some(sg) = sg {
+                self.free[sg].record(stream)?;
+                self.free_used[sg] = true;
+            }
         }
         self.done.record(stream)?;
         if !res_ids.is_empty() {
@@ -457,8 +540,11 @@ impl PrefillMoe {
             self.cache.0.lock().mark_in_use(&res_ids, f);
         }
         // ---- cache warming hints: the most used staged experts
-        if self.warm_per_layer > 0 && (!streamed.is_empty() || !prestaged.is_empty()) {
-            let mut w: Vec<(ExpertId, f32)> = streamed.iter().copied().chain(prestaged.iter().map(|p| p.0)).map(|e| (ExpertId::new(layer, e), count[e] as f32 / t as f32)).collect();
+        if self.warm_per_layer > 0 && n_pre + n_str > 0 {
+            // ascending expert order (stable sort below keeps ties in it)
+            let mut nr: Vec<usize> = items.iter().filter(|x| !matches!(x.1, Src::Res(_))).map(|x| x.0).collect();
+            nr.sort_unstable();
+            let mut w: Vec<(ExpertId, f32)> = nr.iter().copied().map(|e| (ExpertId::new(layer, e), count[e] as f32 / t as f32)).collect();
             w.sort_by(|a, b| b.1.total_cmp(&a.1));
             w.truncate(self.warm_per_layer);
             self.cache.0.lock().prefetch(&w);
@@ -494,10 +580,10 @@ impl PrefillMoe {
         let st = &mut self.stats;
         st.calls += 1;
         st.tokens += t as u64;
-        st.resident_experts += resident.len() as u64;
-        st.prestaged_experts += prestaged.len() as u64;
-        st.streamed_experts += streamed.len() as u64;
-        st.streamed_bytes += (streamed.len() * self.lay.total) as u64;
+        st.resident_experts += n_res as u64;
+        st.prestaged_experts += n_pre as u64;
+        st.streamed_experts += n_str as u64;
+        st.streamed_bytes += (n_str * self.lay.total) as u64;
         st.host_s += t0.elapsed().as_secs_f64();
         Ok(())
     }

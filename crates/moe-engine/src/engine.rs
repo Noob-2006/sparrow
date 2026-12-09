@@ -205,7 +205,7 @@ impl Default for EngineOptions {
             direct_dma: true,
             prefill_moe_tokens: 64,
             prefill_batch: 8,
-            prefill_staging: 160,
+            prefill_staging: 240,
             prefill_warm: 64,
             prefill_prestage: true,
             prefill_chunk: 8192,

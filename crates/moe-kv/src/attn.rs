@@ -1091,6 +1091,20 @@ impl SparseAttention {
 
     /// Promote selected warm blocks into VRAM asynchronously (copy stream). Applied at the next forward.
     fn plan_promotions(&mut self, seq: SeqId, li: usize, groups: &[i32], s: &Stream) -> Result<()> {
+        // round 7 study: MOE_KV_WS_LOG=FILE appends "layer len g g g ..." per decode step (working-set simulation)
+        static WS_LOG: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        if let Some(path) = WS_LOG.get_or_init(|| std::env::var_os("MOE_KV_WS_LOG")) {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let len = self.seqs[&seq].layers[li].len;
+                let mut line = format!("{li} {len}");
+                for g in groups {
+                    line.push(' ');
+                    line.push_str(&g.to_string());
+                }
+                let _ = writeln!(f, "{line}");
+            }
+        }
         if self.hot.clock.len() == 0 {
             return Ok(());
         }

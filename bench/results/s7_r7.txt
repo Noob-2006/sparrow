@@ -1,0 +1,11 @@
+﻿=== server pid 5196 flags:  下午 06:17:26
+[sparrow] chars/token ~ 3.20
+{"engine": "sparrow", "ctx_target": 250000, "prompt_tokens": 254977, "ttft_s": 124.24, "prefill_tok_s": 2052.3, "completion_tokens": 512, "chunks": 503, "decode_tok_s": 56.0, "usage_reported": true, "extra": {}}
+{"engine": "sparrow", "ctx_target": 250000, "prompt_tokens": 253085, "ttft_s": 121.45, "prefill_tok_s": 2083.9, "completion_tokens": 512, "chunks": 304, "decode_tok_s": 74.7, "usage_reported": true, "extra": {}}
+{"engine": "sparrow", "ctx_target": 250000, "prompt_tokens": 253572, "ttft_s": 121.78, "prefill_tok_s": 2082.2, "completion_tokens": 512, "chunks": 320, "decode_tok_s": 71.6, "usage_reported": true, "extra": {}}
+[moe] device-side expert dispatch for decode calls <= 8 tokens   [private 49.67 GB]
+[moe] VRAM used 15.94 / 17.18 GB (device-wide) | process RAM: working set 43.14 GB, private 53.62 GB (pinned experts 33.03 GB) | system RAM available 13.91 / 67.94 GB
+[engine] released 50 MB of prefill staging VRAM for decode
+[engine] released 50 MB of prefill staging VRAM for decode
+[engine] released 50 MB of prefill staging VRAM for decode
+=== done 下午 06:24:25
