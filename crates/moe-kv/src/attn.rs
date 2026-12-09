@@ -756,6 +756,50 @@ impl SparseAttention {
         Ok(())
     }
 
+    /// Round 4: small host -> device upload through the pinned table ring and a copy kernel. A cudaMemcpyAsync
+    /// H2D goes through the copy engine, where it queues behind the expert cache's 3 MB prefetch copies (the
+    /// GPU then idled up to ~1 ms on a 100-byte upload). `cap`: bytes writable at `dst` (rounded up to u64).
+    fn upload_small(&mut self, dst: DevPtr, src: &[u8], cap: usize, s: &Stream) -> Result<()> {
+        let n = src.len().div_ceil(8);
+        if n == 0 {
+            return Ok(());
+        }
+        if n * 8 > cap || n > TAB_RING / 4 || std::env::var_os("MOE_KV_UPLOAD_MEMCPY").is_some() {
+            memcpy_h2d(dst, src.as_ptr(), src.len(), s)?;
+            return Ok(());
+        }
+        let mut o = self.tab_off;
+        if o + n > TAB_RING {
+            o = 0;
+        }
+        while let Some((a, b, ev)) = self.tab_uses.front() {
+            let overlap = *a < o + n && o < *b;
+            if !ev.is_done() {
+                if !overlap {
+                    break;
+                }
+                ev.synchronize()?;
+            }
+            let (_, _, ev) = self.tab_uses.pop_front().unwrap();
+            self.tab_pool.push(ev);
+        }
+        let ring = unsafe { std::slice::from_raw_parts_mut((self.tab_ring.as_ptr() as *mut u8).add(o * 8), n * 8) };
+        ring[..src.len()].copy_from_slice(src);
+        ring[src.len()..].fill(0);
+        ck(
+            unsafe { ffi::moe_kv_copy_u64(dst.as_mut_ptr() as *mut u64, (self.tab_ring_dev as *const u64).add(o), n as i32, s.raw()) },
+            "moe_kv_copy_u64",
+        )?;
+        let ev = match self.tab_pool.pop() {
+            Some(e) => e,
+            None => Event::new()?,
+        };
+        ev.record(s)?;
+        self.tab_uses.push_back((o, o + n, ev));
+        self.tab_off = o + n;
+        Ok(())
+    }
+
     fn meta(&self, r: BlockRef) -> &BlockMeta {
         &self.seqs[&r.seq].layers[r.layer as usize].blocks[r.block as usize]
     }
@@ -2643,9 +2687,11 @@ impl SparseAttention {
                 }
                 let (g_old, g_new) = (p0 / 4, (p0 + t) / 4);
                 let gs: Vec<[i32; 3]> = gv[g_old..g_new].to_vec();
-                memcpy_h2d(self.ws.rpos.ptr(), rp.as_ptr() as *const u8, t * 12, stream)?;
+                let (rptr, gptr) = (self.ws.rpos.ptr(), self.ws.gpos.ptr());
+                let (rcap, gcap) = (self.ws.rpos.len(), self.ws.gpos.len());
+                self.upload_small(rptr, bytemuck::cast_slice(&rp[..t]), rcap, stream)?;
                 if !gs.is_empty() {
-                    memcpy_h2d(self.ws.gpos.ptr(), gs.as_ptr() as *const u8, gs.len() * 12, stream)?;
+                    self.upload_small(gptr, bytemuck::cast_slice(&gs), gcap, stream)?;
                 }
                 self.chunk_rpos = true;
                 self.chunk_gpos = true;

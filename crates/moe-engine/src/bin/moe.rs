@@ -336,6 +336,9 @@ fn main() -> Result<()> {
     }
     eprintln!("[moe] {}", memory_line(&eng));
     if std::env::var_os("MOE_KV_SYNC_STATS").is_some() {
+        for (k, n) in moe_api::cuda::api_trace_report().iter().take(30) {
+            eprintln!("[api] {n:7} {k}");
+        }
         eprintln!("[moe] moe-kv host syncs by source line (original attn.rs numbering): {:?}", moe_kv::attn::sync_stats_report());
     }
     if o.kv_idx_shadow > 0

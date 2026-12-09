@@ -1,6 +1,7 @@
 // Norms, activations, hyper-connection mixing, router top-k, PLE gating, causal conv1d.
 // Rounding to bf16 at the places where the HF reference holds bf16 tensors keeps us close to it.
 #include "common.cuh"
+#include <cstdlib>
 
 // ---------------------------------------------------------------- RMSNorm (Qwen4 style: x*rsqrt(ms+eps)*(1+w))
 // rows of length D. Input f32 (in_f) or bf16 (in_b), row stride in elements.
@@ -473,8 +474,59 @@ __global__ void argmax_rows_kernel(const float* __restrict__ x, int n, int ld, i
         if (l == 0) out[blockIdx.x] = bi == 0x7fffffff ? 0 : bi;
     }
 }
+// Split variant: grid (parts, rows). Each block reduces its slice to a packed key (order-preserving float bits,
+// then ~index so equal values prefer the smaller index = the same winner as the one-block scan for finite x), merged
+// with a 64-bit atomicMax; the last block of a row writes the index and resets the row's key / counter.
+#define AMAX_ROWS 64
+__device__ unsigned long long g_amax_key[AMAX_ROWS];
+__device__ unsigned int g_amax_cnt[AMAX_ROWS];
+__device__ __forceinline__ unsigned long long amax_pack(float v, int i) {
+    unsigned int b = __float_as_uint(v);
+    b = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    return ((unsigned long long)b << 32) | (unsigned long long)(0xffffffffu - (unsigned int)i);
+}
+__global__ void __launch_bounds__(512) argmax_split_kernel(const float* __restrict__ x, int n, int ld, int chunk,
+                                                           int* __restrict__ out) {
+    const int row = blockIdx.y;
+    const float* r = x + (size_t)row * ld;
+    const int lo = blockIdx.x * chunk, hi = min(n, lo + chunk);
+    unsigned long long best = 0ull;
+    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
+        unsigned long long k = amax_pack(r[i], i);
+        best = k > best ? k : best;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        unsigned long long y = __shfl_xor_sync(0xffffffffu, best, o);
+        best = y > best ? y : best;
+    }
+    __shared__ unsigned long long sb[16];
+    __shared__ bool last;
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    if (l == 0) sb[w] = best;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < (int)(blockDim.x >> 5); ++i) best = sb[i] > best ? sb[i] : best;
+        atomicMax(&g_amax_key[row], best);
+        __threadfence();
+        last = atomicAdd(&g_amax_cnt[row], 1u) == gridDim.x - 1;
+        if (last) {
+            __threadfence();
+            unsigned long long k = atomicExch(&g_amax_key[row], 0ull);
+            g_amax_cnt[row] = 0u;
+            out[row] = k == 0ull ? 0 : (int)(0xffffffffu - (unsigned int)(k & 0xffffffffull));
+        }
+    }
+}
 MC_EXPORT void moe_core_argmax_rows(const float* x, int n, int ld, int rows, int* out, cudaStream_t s) {
     if (rows <= 0) return;
+    static int mode = -1;
+    if (mode < 0) { const char* e = getenv("MOE_ARGMAX_OLD"); mode = (e && e[0] == '1') ? 0 : 1; }
+    if (mode == 1 && rows <= AMAX_ROWS && n >= 8192) {
+        const int chunk = 4096;
+        argmax_split_kernel<<<dim3(cdiv(n, chunk), rows), 512, 0, s>>>(x, n, ld, chunk, out);
+        return;
+    }
     argmax_rows_kernel<<<rows, 1024, 0, s>>>(x, n, ld, out);
 }
 

@@ -178,6 +178,7 @@ impl DevMoe {
             let bufs2 = bufs.clone();
             std::thread::Builder::new().name("moe-dev-dispatch".into()).spawn(move || {
                 let _keep = bufs2;
+                crate::boost_thread("MOE_SVC_PRIO", 0);
                 service(rx, ptrs, st, hooks, cache, cpu, hidden, top_k, max_t);
             })?
         };

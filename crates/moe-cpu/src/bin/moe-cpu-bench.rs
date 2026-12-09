@@ -76,6 +76,44 @@ fn main() -> anyhow::Result<()> {
     let n_exp = arg("--experts", 256);
     let iters = arg("--iters", if quick { 60 } else { 300 });
 
+    if args.iter().any(|a| a == "--small") {
+        // decode-shaped device-dispatch miss jobs: T=2 tokens, k experts (half shared by both tokens), FP8 direct
+        let store = Arc::new(SyntheticExpertStore::new(1, n_exp, H, I, 1));
+        let fp8_bytes = (3 * H * I) as f64;
+        let spin = arg("--spin", 20000) as i32;
+        let pth = arg("--p", 8) as i32;
+        let eth = arg("--e", 0) as i32;
+        let pin = args.iter().any(|a| a == "--pin");
+        let be = CpuBackend::new(CpuWeights::Fp8(store.clone() as Arc<dyn ExpertStore>), &CpuBackendConfig { p_threads: pth, e_threads: eth, spin_us: spin, pin, ..Default::default() })?;
+        println!("pool {:?}", be.pool_info());
+        let mut rng = Rng::new(5);
+        let x: Vec<f32> = (0..2 * H).map(|_| rng.normal()).collect();
+        let mut out = vec![0f32; 2 * H];
+        for k in [1usize, 2, 3, 4, 6] {
+            let mut lat = Vec::new();
+            for it in 0..iters + 10 {
+                let ids = pick(&mut rng, k, n_exp);
+                let mut w = Vec::new();
+                for (j, &e) in ids.iter().enumerate() {
+                    if j % 2 == 0 { w.push(ExpertWork { token: 0, expert: e, weight: 0.1 }); w.push(ExpertWork { token: 1, expert: e, weight: 0.1 }); }
+                    else { w.push(ExpertWork { token: (j / 2 % 2) as u32, expert: e, weight: 0.1 }); }
+                }
+                // idle gap like a GPU layer (~400 us) between jobs
+                let g = Instant::now();
+                while g.elapsed().as_micros() < 400 { std::hint::spin_loop(); }
+                let t = Instant::now();
+                be.run_into(0, 2, &x, &w, &mut out)?;
+                if it >= 10 { lat.push(t.elapsed().as_secs_f64()); }
+            }
+            let s = stats(lat);
+            println!("k={k}: median {:.1} us p10 {:.1} p90 {:.1}  -> {:.1} GB/s", s.med * 1e6, s.p10 * 1e6, s.p90 * 1e6, k as f64 * fp8_bytes / s.med / 1e9);
+        }
+        let mut v = Vec::new();
+        for _ in 0..2000 { let t = Instant::now(); be.noop(); v.push(t.elapsed().as_secs_f64()); }
+        let s = stats(v);
+        println!("noop round trip median {:.1} us p90 {:.1}", s.med * 1e6, s.p90 * 1e6);
+        return Ok(());
+    }
     let ci = cpu_info();
     println!("CPU: {ci:?}");
     let t0 = Instant::now();

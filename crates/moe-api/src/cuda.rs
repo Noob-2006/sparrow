@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn cudaStreamCreateWithFlags(s: *mut cudaStream_t, flags: c_uint) -> c_int;
     fn cudaStreamDestroy(s: cudaStream_t) -> c_int;
     fn cudaStreamSynchronize(s: cudaStream_t) -> c_int;
+    fn cudaStreamQuery(s: cudaStream_t) -> c_int;
     fn cudaStreamWaitEvent(s: cudaStream_t, e: cudaEvent_t, flags: c_uint) -> c_int;
     fn cudaEventCreateWithFlags(e: *mut cudaEvent_t, flags: c_uint) -> c_int;
     fn cudaEventRecord(e: cudaEvent_t, s: cudaStream_t) -> c_int;
@@ -195,7 +196,13 @@ impl Stream {
         self.0
     }
     pub fn synchronize(&self) -> Result<(), CudaError> {
+        api_trace("stream_sync");
         check(unsafe { cudaStreamSynchronize(self.0) }, "cudaStreamSynchronize")
+    }
+    /// Non-blocking query; on Windows (WDDM) it also submits the driver's pending command batch to the GPU, so
+    /// queued launches start as soon as the GPU is free instead of at the next flush. Result ignored.
+    pub fn flush(&self) {
+        unsafe { cudaStreamQuery(self.0) };
     }
     pub fn wait(&self, e: &Event) -> Result<(), CudaError> {
         check(unsafe { cudaStreamWaitEvent(self.0, e.0, 0) }, "cudaStreamWaitEvent")
@@ -237,12 +244,15 @@ impl Drop for Event {
 }
 
 pub fn memcpy_h2d(dst: DevPtr, src: *const u8, n: usize, s: &Stream) -> Result<(), CudaError> {
+    api_trace("h2d");
     check(unsafe { cudaMemcpyAsync(dst.as_mut_ptr(), src as *const c_void, n, MEMCPY_H2D, s.raw()) }, "memcpy_h2d")
 }
 pub fn memcpy_d2h(dst: *mut u8, src: DevPtr, n: usize, s: &Stream) -> Result<(), CudaError> {
+    api_trace("d2h");
     check(unsafe { cudaMemcpyAsync(dst as *mut c_void, src.as_ptr(), n, MEMCPY_D2H, s.raw()) }, "memcpy_d2h")
 }
 pub fn memcpy_d2d(dst: DevPtr, src: DevPtr, n: usize, s: &Stream) -> Result<(), CudaError> {
+    api_trace("d2d");
     check(unsafe { cudaMemcpyAsync(dst.as_mut_ptr(), src.as_ptr(), n, MEMCPY_D2D, s.raw()) }, "memcpy_d2d")
 }
 
@@ -264,4 +274,35 @@ mod tests {
         s.synchronize().unwrap();
         assert_eq!(out, h.as_slice());
     }
+}
+
+// Diagnostics (env MOE_API_TRACE=1): count host syncs / memcpys by calling site (first frame outside moe_api).
+static API_TRACE: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+fn api_trace(kind: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("MOE_API_TRACE").is_some()) {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let mut site = Vec::new();
+    for l in bt.lines() {
+        let l = l.trim();
+        if let Some(i) = l.find(": ") {
+            let name = &l[i + 2..];
+            if name.contains("moe_") && !name.contains("moe_api::cuda") && !name.contains("api_trace") {
+                site.push(name.split("::h").next().unwrap_or(name).to_string());
+                if site.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    let key = format!("{kind} <- {}", site.join(" <- "));
+    *API_TRACE.lock().unwrap().get_or_insert_with(Default::default).entry(key).or_insert(0) += 1;
+}
+pub fn api_trace_report() -> Vec<(String, u64)> {
+    let g = API_TRACE.lock().unwrap();
+    let mut v: Vec<(String, u64)> = g.as_ref().map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v
 }

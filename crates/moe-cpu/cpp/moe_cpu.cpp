@@ -1,4 +1,4 @@
-// moe-cpu C++ kernels: INT8 (AVX-VNNI vpdpbusd / AVX2 maddubs) and FP8-direct routed-expert compute,
+﻿// moe-cpu C++ kernels: INT8 (AVX-VNNI vpdpbusd / AVX2 maddubs) and FP8-direct routed-expert compute,
 // persistent thread pool pinned to P-cores (E-cores optional).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -203,13 +203,16 @@ static inline void rg_dot_i8(const uint8_t* chunk, int nblk, const int8_t* const
 }
 
 // ───────────────────────────── FP8 direct ─────────────────────────────
+#ifndef MOE_PF
+#define MOE_PF 0
+#endif
 // E4M3 byte -> f16 bits: sign<<8 | (b&0x7F)<<7 gives value * 2^-8 exactly (normals and subnormals);
 // the 256 factor is folded into the block scale. NaN (0x7F/0xFF) never occurs in weights.
+// Sign-extending the byte to 16 bits and shifting left by 7 puts the sign at bit 15, a copy of it at bit 14 and
+// b&0x7F at bits 13..7; masking bit 14 gives the same f16 bits as (b&0x80)<<8 | (b&0x7F)<<7 in 3 ops instead of 6.
 static inline void fp8x16_to_f32(const uint8_t* p, __m256& lo, __m256& hi) {
-    __m256i v = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
-    __m256i mag = _mm256_and_si256(_mm256_slli_epi16(v, 7), _mm256_set1_epi16(0x3F80));
-    __m256i sgn = _mm256_and_si256(_mm256_slli_epi16(v, 8), _mm256_set1_epi16((short)0x8000));
-    __m256i h = _mm256_or_si256(mag, sgn);
+    __m256i v = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
+    __m256i h = _mm256_and_si256(_mm256_slli_epi16(v, 7), _mm256_set1_epi16((short)0xBF80));
     lo = _mm256_cvtph_ps(_mm256_castsi256_si128(h));
     hi = _mm256_cvtph_ps(_mm256_extracti128_si256(h, 1));
 }
@@ -221,6 +224,7 @@ static inline void dot4_fp8(const uint8_t* w, int cols, const float* srow, const
     __m256 tot[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     for (int b = 0; b < nblk; b++) {
         __m256 a[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+        if (MOE_PF) for (int r = 0; r < 4; r++) { _mm_prefetch((const char*)(w + (size_t)r * cols + b * 128 + MOE_PF), _MM_HINT_T0); _mm_prefetch((const char*)(w + (size_t)r * cols + b * 128 + MOE_PF + 64), _MM_HINT_T0); }
         for (int c = b * 128; c < b * 128 + 128; c += 16) {
             __m256 x0 = _mm256_loadu_ps(x + c), x1 = _mm256_loadu_ps(x + c + 8);
             for (int r = 0; r < 4; r++) {
@@ -234,6 +238,34 @@ static inline void dot4_fp8(const uint8_t* w, int cols, const float* srow, const
         for (int r = 0; r < 4; r++) tot[r] = _mm256_fmadd_ps(a[r], s, tot[r]);
     }
     for (int r = 0; r < 4; r++) out[r] = hsum256(tot[r]);
+}
+
+// dot4_fp8 for two vectors at once (weights decoded once); per vector the same operations in the same order.
+static inline void dot4_fp8_x2(const uint8_t* w, int cols, const float* srow, const float* x, const float* y,
+                               float* ox, float* oy) {
+    int nblk = cols / 128;
+    __m256 tx[4], ty[4];
+    for (int r = 0; r < 4; r++) { tx[r] = _mm256_setzero_ps(); ty[r] = _mm256_setzero_ps(); }
+    for (int b = 0; b < nblk; b++) {
+        __m256 ax[4], ay[4];
+        for (int r = 0; r < 4; r++) { ax[r] = _mm256_setzero_ps(); ay[r] = _mm256_setzero_ps(); }
+        if (MOE_PF) for (int r = 0; r < 4; r++) { _mm_prefetch((const char*)(w + (size_t)r * cols + b * 128 + MOE_PF), _MM_HINT_T0); _mm_prefetch((const char*)(w + (size_t)r * cols + b * 128 + MOE_PF + 64), _MM_HINT_T0); }
+        for (int c = b * 128; c < b * 128 + 128; c += 16) {
+            __m256 x0 = _mm256_loadu_ps(x + c), x1 = _mm256_loadu_ps(x + c + 8);
+            __m256 y0 = _mm256_loadu_ps(y + c), y1 = _mm256_loadu_ps(y + c + 8);
+            for (int r = 0; r < 4; r++) {
+                __m256 w0, w1;
+                fp8x16_to_f32(w + (size_t)r * cols + c, w0, w1);
+                ax[r] = _mm256_fmadd_ps(w0, x0, ax[r]);
+                ax[r] = _mm256_fmadd_ps(w1, x1, ax[r]);
+                ay[r] = _mm256_fmadd_ps(w0, y0, ay[r]);
+                ay[r] = _mm256_fmadd_ps(w1, y1, ay[r]);
+            }
+        }
+        __m256 s = _mm256_set1_ps(srow[b] * 256.f);
+        for (int r = 0; r < 4; r++) { tx[r] = _mm256_fmadd_ps(ax[r], s, tx[r]); ty[r] = _mm256_fmadd_ps(ay[r], s, ty[r]); }
+    }
+    for (int r = 0; r < 4; r++) { ox[r] = hsum256(tx[r]); oy[r] = hsum256(ty[r]); }
 }
 
 static inline float silu(float g) { return g / (1.f + std::exp(-g)); }
@@ -492,7 +524,19 @@ static void task_fp8(Pool* p, int tid) {
         const uint8_t* up = E.up + (size_t)r0 * H;
         const float* gs = E.gs + (size_t)(r0 / 128) * nbh;
         const float* us = E.us + (size_t)(r0 / 128) * nbh;
-        for (int o = J.tok_off[e]; o < J.tok_off[e + 1]; o++) {
+        int o = J.tok_off[e];
+        const int oe = J.tok_off[e + 1];
+        for (; o + 1 < oe; o += 2) {
+            const float* x = J.x + (size_t)J.tok_idx[o] * H;
+            const float* y = J.x + (size_t)J.tok_idx[o + 1] * H;
+            float gx[4], ux[4], gy[4], uy[4];
+            dot4_fp8_x2(g, H, gs, x, y, gx, gy);
+            dot4_fp8_x2(up, H, us, x, y, ux, uy);
+            float* hx = p->H + (size_t)o * I + r0;
+            float* hy = p->H + (size_t)(o + 1) * I + r0;
+            for (int r = 0; r < 4; r++) { hx[r] = h_gpu(gx[r], ux[r]); hy[r] = h_gpu(gy[r], uy[r]); }
+        }
+        for (; o < oe; o++) {
             const float* x = J.x + (size_t)J.tok_idx[o] * H;
             float gg[4], uu[4];
             dot4_fp8(g, H, gs, x, gg);
@@ -510,7 +554,21 @@ static void task_fp8(Pool* p, int tid) {
             const MoeCpuExpert& E = J.experts[e];
             const uint8_t* d = E.down + (size_t)r0 * I;
             const float* ds = E.ds + (size_t)(r0 / 128) * nbi;
-            for (int o = J.tok_off[e]; o < J.tok_off[e + 1]; o++) {
+            int o = J.tok_off[e];
+            const int oe = J.tok_off[e + 1];
+            for (; o + 1 < oe; o += 2) {
+                const float* h0 = p->H + (size_t)o * I;
+                const float* h1 = p->H + (size_t)(o + 1) * I;
+                alignas(32) float y[8], z[8];
+                dot4_fp8_x2(d, I, ds, h0, h1, y, z);
+                dot4_fp8_x2(d + (size_t)4 * I, I, ds, h0, h1, y + 4, z + 4);
+                for (int r = 0; r < 8; r++) { y[r] = rbf(y[r]); z[r] = rbf(z[r]); }
+                float* orow = J.out + (size_t)J.tok_idx[o] * H + r0;
+                _mm256_storeu_ps(orow, _mm256_fmadd_ps(_mm256_load_ps(y), _mm256_set1_ps(J.tok_w[o]), _mm256_loadu_ps(orow)));
+                float* orow1 = J.out + (size_t)J.tok_idx[o + 1] * H + r0;
+                _mm256_storeu_ps(orow1, _mm256_fmadd_ps(_mm256_load_ps(z), _mm256_set1_ps(J.tok_w[o + 1]), _mm256_loadu_ps(orow1)));
+            }
+            for (; o < oe; o++) {
                 const float* h = p->H + (size_t)o * I;
                 alignas(32) float y[8];
                 dot4_fp8(d, I, ds, h, y);

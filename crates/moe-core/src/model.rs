@@ -332,6 +332,10 @@ struct Ws {
     emb: DeviceBuffer,
     logits: DeviceBuffer,
     pin_emb: PinnedBuffer,
+    /// round 4: the last copy out of each pin_emb half (embed waits for it instead of draining the stream)
+    emb_ev: [Event; 2],
+    /// the last copy out of pin_dl
+    dl_ev: Event,
     pin_ple: PinnedBuffer,
     /// decode-sized PLE rows (<= 8 tokens): copied by a kernel, guarded by ple_ev (no stream sync)
     pin_ple_small: PinnedBuffer,
@@ -448,6 +452,8 @@ impl Ws {
             emb: nb(c * d.h * b)?,
             logits: nb(LOGIT_ROWS * d.vocab * f)?,
             pin_emb: PinnedBuffer::new(2 * c * d.h * b)?,
+            emb_ev: [Event::new()?, Event::new()?],
+            dl_ev: Event::new()?,
             pin_ple: PinnedBuffer::new(c * d.p * b)?,
             pin_ple_small: PinnedBuffer::new(8 * d.p * b)?,
             ple_ev: Event::new()?,
@@ -499,6 +505,11 @@ struct Engine {
     /// into `argmax_out`) instead of copying the logits
     argmax_mode: bool,
     argmax_out: Vec<u32>,
+    /// round 4: verify argmax read deferred until the MTP shadow pass is enqueued (rows pending in pin_argmax,
+    /// complete when argmax_ev is)
+    defer_argmax: bool,
+    argmax_pending: usize,
+    argmax_ev: Event,
     pin_argmax: PinnedBuffer,
     /// MTP drafts in argmax mode score only the first `draft_rows` lm_head rows (0 = full vocabulary)
     draft_rows: usize,
@@ -1049,6 +1060,14 @@ impl Engine {
     /// One decoder layer over X = ws.x ([t, HS] f32). `next_norm`: hc_norm weight of the hyper-connection module
     /// that consumes X next (fused into the final inject; None when something else, e.g. PLE, reads X first).
     fn layer(&mut self, lw: &LayerW, st: &SeqState, c: &LayerCtx, next_norm: Option<DevPtr>) -> Result<()> {
+        let r = self.layer_inner(lw, st, c, next_norm);
+        if c.t <= 8 && wddm_flush_on() {
+            self.stream.flush();
+        }
+        r
+    }
+
+    fn layer_inner(&mut self, lw: &LayerW, st: &SeqState, c: &LayerCtx, next_norm: Option<DevPtr>) -> Result<()> {
         let (t, l0) = (c.t, c.pos0);
         if let Some(p) = &lw.ple {
             let pi = self.ple_index[c.layer].ok_or_else(|| anyhow!("ple index"))?;
@@ -1204,7 +1223,14 @@ impl Engine {
         let n = toks.len() * h * 2;
         let off = region * (self.ws.pin_emb.len() / 2);
         let s = &self.stream;
-        s.synchronize()?;
+        // only the previous copy out of this pinned half must be done (a full stream drain here stalled the GPU
+        // mid-step, e.g. before the MTP shadow pass); MOE_EMBED_SYNC=1 restores the drain
+        static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FULL.get_or_init(|| std::env::var("MOE_EMBED_SYNC").is_ok_and(|v| v == "1")) {
+            s.synchronize()?;
+        } else {
+            self.ws.emb_ev[region].synchronize()?;
+        }
         let pin = unsafe { std::slice::from_raw_parts_mut(self.ws.pin_emb.as_ptr().add(off), n) };
         for (i, &tk) in toks.iter().enumerate() {
             if tk as usize >= self.d.vocab {
@@ -1212,7 +1238,14 @@ impl Engine {
             }
             pin[i * h * 2..(i + 1) * h * 2].copy_from_slice(w.embed_row(tk, h));
         }
-        memcpy_h2d(self.ws.emb.ptr(), unsafe { self.ws.pin_emb.as_ptr().add(off) }, n, s)?;
+        if n <= 64 * 1024 && small_copy_kernel() {
+            // decode: a copy kernel reads the pinned rows (an H2D memcpy queues on the copy engine behind the
+            // expert cache's prefetch copies)
+            gpu::copy_raw(self.ws.emb.ptr().as_mut_ptr::<u8>(), unsafe { self.ws.pin_emb.as_ptr().add(off) }, n, s)?;
+        } else {
+            memcpy_h2d(self.ws.emb.ptr(), unsafe { self.ws.pin_emb.as_ptr().add(off) }, n, s)?;
+        }
+        self.ws.emb_ev[region].record(s)?;
         Ok(())
     }
 
@@ -1290,6 +1323,14 @@ impl Engine {
                 lw.rows = vrows as i32;
             }
             let vn = lw.rows as usize;
+            if self.defer_argmax && rows.len() <= LOGIT_ROWS {
+                let n = rows.len();
+                gpu::linear(&lw, self.ws.mixed.ptr().offset(r * h * 2), h, self.ws.logits.ptr(), v, n, false, s)?;
+                gpu::argmax_rows(self.ws.logits.ptr(), vn, v, n, self.pin_argmax.as_ptr() as *mut i32, s)?;
+                self.argmax_ev.record(s)?;
+                self.argmax_pending = n;
+                return Ok(());
+            }
             while r < rows.end {
                 let n = (rows.end - r).min(LOGIT_ROWS);
                 gpu::linear(&lw, self.ws.mixed.ptr().offset(r * h * 2), h, self.ws.logits.ptr(), v, n, false, s)?;
@@ -1352,10 +1393,14 @@ impl Engine {
         self.xn_ready = false;
         self.hc_pre(&m.layer.attn_hc, self.ws.x.ptr(), t)?;
         let hid = Hidden { ptr: self.ws.mixed.ptr(), n_tokens: t, dim: self.d.h };
-        match c.rope_off {
+        let r = match c.rope_off {
             Some(o) => self.attn.forward_mrope(c.attn_seq, c.layer, &hid, pos0, &self.rope[o..o + t], self.ws.blk_b.ptr(), &self.stream),
             None => self.attn.forward(c.attn_seq, c.layer, &hid, pos0, self.ws.blk_b.ptr(), &self.stream),
+        };
+        if t <= 8 && wddm_flush_on() {
+            self.stream.flush();
         }
+        r
     }
 
     /// MTP input streams X = fc_hidden(norm_h(h)) + fc_embedding(norm_e(embed(tok))) into ws.x (h rows in ws.mh_in).
@@ -1460,7 +1505,7 @@ impl Qwen4Model {
         }
         Ok(Self {
             w,
-            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, draft_q4: None, want_draft_p: false, last_draft_p: 0.0, drafting: false, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
+            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), defer_argmax: false, argmax_pending: 0, argmax_ev: Event::new()?, pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, draft_q4: None, want_draft_p: false, last_draft_p: 0.0, drafting: false, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
             seqs: HashMap::new(),
             next_seq: 1,
         })
@@ -1838,7 +1883,11 @@ impl Qwen4Model {
             self.e.attn.truncate(st.attn_seq, start + done).ok();
             return Err(e);
         }
-        self.e.stream.synchronize()?;
+        // greedy decode (argmax mode): everything the host reads is already complete (argmax event); the device
+        // dispatch drain below waits for the MoE layers' service jobs, the queued MTP shadow pass keeps running
+        if !(self.e.argmax_mode && all_logits && n <= 8 && defer_argmax_on()) {
+            self.e.stream.synchronize()?;
+        }
         self.e.moe.device_flush()?;
         Ok(ForwardOut { logits, n_out, last_hidden: Hidden { ptr: hid_out, n_tokens: n_out, dim: hs } })
     }
@@ -1866,12 +1915,18 @@ impl Qwen4Model {
         let d = &e.d;
         gpu::embed_streams(e.ws.emb.ptr(), d.h, d.ns, t, e.ws.x.ptr(), &e.stream)?;
         e.xn_ready = false;
-        // graph mode: the DeltaNet position comes from ws.dl (embed() synchronized the stream, so the pinned
-        // staging word is free)
+        // graph mode: the DeltaNet position comes from ws.dl (the pinned staging word is free once its previous
+        // copy is done)
         e.dl_on = e.opts.graphs && e.opts.fused && t <= 8 && l0 > 0 && !e.graphs_broken;
         if e.dl_on {
+            e.ws.dl_ev.synchronize()?;
             unsafe { *(e.ws.pin_dl.as_ptr() as *mut i64) = l0 as i64 };
-            memcpy_h2d(e.ws.dl.ptr(), e.ws.pin_dl.as_ptr(), 8, &e.stream)?;
+            if small_copy_kernel() {
+                gpu::copy_raw(e.ws.dl.ptr().as_mut_ptr::<u8>(), e.ws.pin_dl.as_ptr(), 8, &e.stream)?;
+            } else {
+                memcpy_h2d(e.ws.dl.ptr(), e.ws.pin_dl.as_ptr(), 8, &e.stream)?;
+            }
+            e.ws.dl_ev.record(&e.stream)?;
         }
         e.dev_on = e.opts.dev_moe && e.opts.fused && t <= 8 && e.moe.device_capable(t);
         let nl = e.cfg.num_hidden_layers;
@@ -1895,8 +1950,14 @@ impl Qwen4Model {
         let hs = e.d.hs;
         gpu::f32_to_bf16(e.ws.x.ptr(), hs, hs, t, st.hist.ptr(), hs, &e.stream)?;
         e.final_mix(&w.mixer, t)?;
+        // greedy decode: lm_head + argmax are enqueued, the MTP shadow pass is queued behind them, and the host
+        // waits only for the argmax (the GPU keeps working on the shadow pass while the host takes the next step)
+        e.defer_argmax = e.argmax_mode && !e.drafting && t <= 8 && defer_argmax_on();
+        e.argmax_pending = 0;
         if let Some(r) = logit_rows {
-            e.logits(w, r, logits)?;
+            let res = e.logits(w, r, logits);
+            e.defer_argmax = false;
+            res?;
         }
         // MTP shadow: pairs (h_p, tok_{p+1}) for p in [l0-1, l0+t-2]
         let mut mtp_ok = st.mtp_ok;
@@ -1939,8 +2000,35 @@ impl Qwen4Model {
         // a forward of t >= ring rows writes the states of lengths l0+t-keep+1 ..= l0+t only (keep = ring-1); the slot of
         // length l0+t-keep holds a stale state (round 4 fix: was l0+t-keep, a 3-row rollback after T=4 used it)
         st.valid_min = if t < ring { st.valid_min.max((l0 + t).saturating_sub(ring - 1)) } else { l0 + t - keep + 1 };
+        let e = &mut self.e;
+        if e.argmax_pending > 0 {
+            e.argmax_ev.synchronize()?;
+            let a = unsafe { std::slice::from_raw_parts(e.pin_argmax.as_ptr() as *const i32, e.argmax_pending) };
+            e.argmax_out.extend(a.iter().map(|&x| x as u32));
+            e.argmax_pending = 0;
+        }
         Ok(())
     }
+}
+
+/// Round 4 (MOE_SMALL_MEMCPY=1 restores memcpys): small decode uploads from pinned memory use a copy kernel.
+fn small_copy_kernel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MOE_SMALL_MEMCPY").is_ok_and(|v| v == "1"))
+}
+
+/// Round 4 (MOE_WDDM_FLUSH=0 disables): submit the driver's pending launches after every decode layer (WDDM
+/// batches launches until a flush; queued work then sat behind an idle GPU).
+fn wddm_flush_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MOE_WDDM_FLUSH").is_ok_and(|v| v == "0"))
+}
+
+/// Round 4 (MOE_DEFER_ARGMAX=0 disables): greedy decode forwards defer the argmax read past the MTP shadow pass
+/// and skip the end-of-forward stream drain.
+fn defer_argmax_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MOE_DEFER_ARGMAX").is_ok_and(|v| v == "0"))
 }
 
 impl Qwen4Model {

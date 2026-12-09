@@ -869,6 +869,7 @@ impl CausalLm for MoeEngine {
         }
     }
     fn forward_argmax(&mut self, seq: SeqId, tokens: &[u32]) -> Result<(Vec<u32>, Hidden)> {
+        crate::boost_thread("MOE_HOST_PRIO", 0);
         let (o, am) = self.forward_gen(seq, tokens, true, None, true)?;
         Ok((am, o.last_hidden))
     }

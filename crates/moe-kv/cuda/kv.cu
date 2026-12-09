@@ -4,6 +4,7 @@
 //
 // Fixed model geometry (asserted on the Rust side): head_dim 256, 16 q heads, 2 kv heads, indexer 4x128,
 // rotary dims 64, compress ratio 4, budget 2048 tokens (= 512 groups), 64-token KV blocks.
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -755,6 +756,34 @@ __device__ __forceinline__ uint32_t hash32(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
     return x;
 }
+// Radix digit pick, same result as the serial scan "b = 255..1: stop when cum + hist[b] >= need" (else b = 0;
+// cum = sum of bins above b), done by warp 0 with a lane prefix sum (the serial loop was ~3.5 us per pass).
+// Must be called by all 32 lanes of warp 0; the lane holding the answer returns true and sets b / cum.
+__device__ __forceinline__ bool radix_pick_warp(const unsigned int* hist, unsigned int need, int* ob, unsigned int* ocum) {
+    const int lane = threadIdx.x & 31;
+    const int hi = 255 - 8 * lane;
+    unsigned int h[8], s = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) { h[k] = hist[hi - k]; s += h[k]; }
+    unsigned int incl = s;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        unsigned int y = __shfl_up_sync(0xffffffffu, incl, o);
+        if (lane >= o) incl += y;
+    }
+    const unsigned int ok = __ballot_sync(0xffffffffu, incl >= need || lane == 31);
+    if (lane != __ffs(ok) - 1) return false;
+    unsigned int cum = incl - s;
+    int k = 0;
+    for (; k < 8; ++k) {
+        if (hi - k == 0) break;
+        if (cum + h[k] >= need) break;
+        cum += h[k];
+    }
+    *ob = hi - k;
+    *ocum = cum;
+    return true;
+}
 // j-th largest (1-based) of keys[0..n) via 4 x 8-bit radix passes; all threads of the block must call it.
 __device__ unsigned int kth_largest_u32(const unsigned int* keys, int n, int j, unsigned int* hist /*256*/) {
     __shared__ unsigned int s_pre, s_msk, s_need;
@@ -769,16 +798,14 @@ __device__ unsigned int kth_largest_u32(const unsigned int* keys, int n, int j, 
             if ((k & msk) == pre) atomicAdd(&hist[(k >> shift) & 255u], 1u);
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            unsigned int cum = 0, need = s_need;
-            int b = 255;
-            for (; b > 0; b--) {
-                if (cum + hist[b] >= need) break;
-                cum += hist[b];
+        if (threadIdx.x < 32) {
+            unsigned int cum, need = s_need;
+            int b;
+            if (radix_pick_warp(hist, need, &b, &cum)) {
+                s_need = need - cum;
+                s_pre = pre | ((unsigned int)b << shift);
+                s_msk = msk | (255u << shift);
             }
-            s_need = need - cum;
-            s_pre = pre | ((unsigned int)b << shift);
-            s_msk = msk | (255u << shift);
         }
         __syncthreads();
     }
@@ -848,6 +875,81 @@ __global__ void __launch_bounds__(512) idx_thresh_kernel(const float* __restrict
     }
 }
 
+// Split threshold (same result as idx_thresh_kernel): (1) grid (PS/128 + SELW/128, Tq) scores the PS samples and
+// the SELW warm-start groups of each row into scratch[r*Gstride + 0..PS+SELW) with the same score_global; (2) one
+// block per row does the state init, the warm-start min and the radix select. The one-block version spent most of
+// its ~25 us on the 2560 dependent random key reads.
+__global__ void __launch_bounds__(128) idx_thr_sample_kernel(const float* __restrict__ qidx, int rowpos0, IdxKeys K,
+                                                            const int* __restrict__ sref, const int* __restrict__ sref_cnt,
+                                                            float* scratch, int Gstride) {
+    const int r = blockIdx.y, tid = threadIdx.x;
+    const int vis = vis_of(rowpos0, r);
+    if (vis <= CAP) return;
+    const bool warm = blockIdx.x >= PS / 128;
+    if (warm && *sref_cnt < SELW) return;
+    __shared__ float q[IH * ID];
+    __shared__ float s_lut[32];
+    tq_lut_init(s_lut, 4, tid);
+    K.lut = s_lut;
+    for (int i = tid; i < IH * ID; i += 128) q[i] = qidx[(size_t)r * IH * ID + i];
+    __syncthreads();
+    float* out = scratch + (size_t)r * Gstride;
+    if (!warm) {
+        const int i = blockIdx.x * 128 + tid;
+        long long lo = (long long)i * vis / PS, hi = (long long)(i + 1) * vis / PS;
+        int g = (int)(lo + hash32((uint32_t)(i * 2654435761u) ^ (uint32_t)rowpos0) % (uint32_t)max(1LL, hi - lo));
+        out[i] = score_global(q, K, g);
+    } else {
+        const int i = (blockIdx.x - PS / 128) * 128 + tid;
+        int g = sref[i];
+        out[PS + i] = (g >= 0 && g < vis) ? score_global(q, K, g) : -1.0f;
+    }
+}
+__global__ void __launch_bounds__(512) idx_thr_final_kernel(int rowpos0, const int* __restrict__ sref_cnt, int* mode,
+                                                           float* thr, int* cand_cnt, RowState* st, unsigned int* ghist,
+                                                           const float* __restrict__ scratch, int Gstride) {
+    int r = blockIdx.x;
+    int tid = threadIdx.x;
+    __shared__ float red[16];
+    __shared__ unsigned int skey[PS];
+    int vis = vis_of(rowpos0, r);
+    int sc = *sref_cnt;
+    for (int i = tid; i < 4096; i += blockDim.x) ghist[(size_t)r * 4096 + i] = 0u;
+    if (tid == 0) {
+        cand_cnt[r] = 0;
+        RowState s; s.prefix = 0; s.mask = 0; s.thr_key = 0; s.v = 0; s.need = SELW; s.above = 0; s.resolved = 0; s.pad = 0;
+        st[r] = s;
+    }
+    if (vis <= SELW) {
+        if (tid == 0) mode[r] = 0;
+        return;
+    }
+    if (vis <= CAP) {
+        if (tid == 0) { mode[r] = 1; thr[r] = -1.0f; }
+        return;
+    }
+    const float* in = scratch + (size_t)r * Gstride;
+    float wthr = -1.0f;
+    if (sc >= SELW) {
+        float m = warp_min(in[PS + tid]);
+        if ((tid & 31) == 0) red[tid >> 5] = m;
+        __syncthreads();
+        float mm = red[0];
+        for (int i = 1; i < 16; i++) mm = fminf(mm, red[i]);
+        wthr = mm;
+    }
+    for (int i = tid; i < PS; i += blockDim.x) skey[i] = __float_as_uint(in[i]);
+    __syncthreads();
+    __shared__ unsigned int hist[256];
+    int j = (int)(((long long)PTARGET * PS + vis / 2) / vis);
+    j = max(1, min(PS, j));
+    unsigned int kj = kth_largest_u32(skey, PS, j, hist);
+    if (tid == 0) {
+        mode[r] = 1;
+        thr[r] = fmaxf(wthr, __uint_as_float(kj));
+    }
+}
+
 // grid (ceil(Gmax/128)), block 128, dynamic smem = Tq*IH*ID*4 + 128*65*4
 __global__ void __launch_bounds__(128) idx_score_kernel(const float* __restrict__ qidx, int rowpos0, int Tq, int Gmax,
                                                        IdxKeys K, const int* __restrict__ mode, const float* __restrict__ thr,
@@ -897,6 +999,77 @@ __global__ void __launch_bounds__(128) idx_score_kernel(const float* __restrict_
     }
 }
 
+// FP8-key scan, one thread per group, NT rows: every key word converted once and applied to all heads / rows with
+// float4 query loads. Per (row, head) the accumulation runs over w = 0..31 in order as in score_fp8_words, and the
+// head sum / scale / divide are the same _rn ops: bit-identical scores.
+template <int NT>
+__global__ void __launch_bounds__(128) idx_score_fp8_kernel(const float* __restrict__ qidx, int rowpos0, int Tq, int Gmax,
+                                                           const uint8_t* __restrict__ k8, const float* __restrict__ ks,
+                                                           const int* __restrict__ mode, const float* __restrict__ thr,
+                                                           int* cand_cnt, int* cand_idx, float* cand_sc) {
+    __shared__ __align__(16) float q[NT * IH * ID];
+    const int tid = threadIdx.x;
+    const int gbase = blockIdx.x * 128;
+    bool any = false;
+    for (int r = 0; r < Tq; r++) any |= (mode[r] == 1 && gbase < vis_of(rowpos0, r));
+    if (!any) return;
+    for (int i = tid; i < Tq * IH * ID; i += 128) q[i] = qidx[i];
+    __syncthreads();
+    const int g = gbase + tid;
+    if (g >= Gmax) return;
+    bool act[NT];
+#pragma unroll
+    for (int r = 0; r < NT; r++) act[r] = r < Tq && mode[r] == 1 && g < vis_of(rowpos0, r);
+    const uint4* kp = reinterpret_cast<const uint4*>(k8 + (size_t)g * 128);
+    uint32_t kw[32];
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        uint4 v = __ldg(kp + i);
+        kw[4 * i] = v.x; kw[4 * i + 1] = v.y; kw[4 * i + 2] = v.z; kw[4 * i + 3] = v.w;
+    }
+    const float ksc = __ldg(ks + g);
+    float a[NT][IH];
+#pragma unroll
+    for (int r = 0; r < NT; r++)
+#pragma unroll
+        for (int h = 0; h < IH; h++) a[r][h] = 0.f;
+#pragma unroll
+    for (int w = 0; w < 32; w++) {
+        float k4[4];
+        fp8x4_to_f32(kw[w], k4);
+#pragma unroll
+        for (int r = 0; r < NT; r++) {
+            if (r < Tq) {
+#pragma unroll
+                for (int h = 0; h < IH; h++) {
+                    const float4 qv = *reinterpret_cast<const float4*>(q + r * IH * ID + h * ID + 4 * w);
+                    float x = a[r][h];
+                    x = __fmaf_rn(qv.x, k4[0], x);
+                    x = __fmaf_rn(qv.y, k4[1], x);
+                    x = __fmaf_rn(qv.z, k4[2], x);
+                    x = __fmaf_rn(qv.w, k4[3], x);
+                    a[r][h] = x;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NT; r++) {
+        if (!act[r]) continue;
+        float sc = 0.f;
+#pragma unroll
+        for (int h = 0; h < IH; h++) sc = __fadd_rn(sc, fmaxf(__fmul_rn(a[r][h], ksc), 0.f));
+        sc = __fdiv_rn(sc, 11.313708498984761f);
+        if (sc >= thr[r]) {
+            int slot = atomicAdd(&cand_cnt[r], 1);
+            if (slot < CAP) {
+                cand_idx[(size_t)r * CAP + slot] = g;
+                cand_sc[(size_t)r * CAP + slot] = sc;
+            }
+        }
+    }
+}
+
 // Exact top-512 among candidates (n <= CAP), ties broken by smallest group index, output sorted ascending.
 // grid Tq, block 1024, dynamic smem: keys[CAP] idx[CAP] ties[CAP] out[512] hist[256] + scalars
 __global__ void __launch_bounds__(1024) idx_select_kernel(int which, int rowpos0, int* mode, const int* __restrict__ cand_cnt,
@@ -940,16 +1113,14 @@ __global__ void __launch_bounds__(1024) idx_select_kernel(int which, int rowpos0
             if ((k & msk) == pre) atomicAdd(&hist[(k >> shift) & 255u], 1u);
         }
         __syncthreads();
-        if (tid == 0) {
-            unsigned int cum = 0, need = s_need;
-            int b = 255;
-            for (; b > 0; b--) {
-                if (cum + hist[b] >= need) break;
-                cum += hist[b];
+        if (tid < 32) {
+            unsigned int cum, need = s_need;
+            int b;
+            if (radix_pick_warp(hist, need, &b, &cum)) {
+                s_need = need - cum;
+                s_prefix = pre | ((unsigned int)b << shift);
+                s_mask = msk | (255u << shift);
             }
-            s_need = need - cum;
-            s_prefix = pre | ((unsigned int)b << shift);
-            s_mask = msk | (255u << shift);
         }
         __syncthreads();
     }
@@ -2426,11 +2597,28 @@ int moe_kv_select(const float* qidx, const float* qrot, int Tq, int rowpos0, con
     const float* qs = K.tq ? qrot : qidx;  // query of the scan
     RowState* rs = (RowState*)ws->rowstate;
     int Gmax = vis_of(rowpos0, Tq - 1);
-    idx_thresh_kernel<<<Tq, 512, 0, st>>>(qs, rowpos0, K, sref, sref_cnt, ws->mode, ws->thr, ws->cand_cnt, rs, ws->ghist);
+    static int thr_old = -1;
+    if (thr_old < 0) { const char* e = getenv("MOE_IDX_THRESH_OLD"); thr_old = (e && e[0] == '1') ? 1 : 0; }
+    if (thr_old || Gmax <= CAP || ws->Gstride < PS + SELW) {
+        idx_thresh_kernel<<<Tq, 512, 0, st>>>(qs, rowpos0, K, sref, sref_cnt, ws->mode, ws->thr, ws->cand_cnt, rs, ws->ghist);
+    } else {
+        idx_thr_sample_kernel<<<dim3(PS / 128 + SELW / 128, Tq), 128, 0, st>>>(qs, rowpos0, K, sref, sref_cnt, ws->scratch, ws->Gstride);
+        idx_thr_final_kernel<<<Tq, 512, 0, st>>>(rowpos0, sref_cnt, ws->mode, ws->thr, ws->cand_cnt, rs, ws->ghist, ws->scratch, ws->Gstride);
+    }
     if (Gmax > SELW) {
-        size_t smem = (size_t)Tq * IH * ID * 4 + 128 * 65 * 4;
-        idx_score_kernel<<<(Gmax + 127) / 128, 128, smem, st>>>(qs, rowpos0, Tq, Gmax, K, ws->mode, ws->thr, ws->cand_cnt,
-                                                                 ws->cand_idx, ws->cand_sc);
+        static int fast = -1;
+        if (fast < 0) { const char* e = getenv("MOE_IDX_SCORE_OLD"); fast = (e && e[0] == '1') ? 0 : 1; }
+        const int gs = (Gmax + 127) / 128;
+        if (fast && K.fp8 && !K.q4 && !K.tq) {
+            if (Tq <= 1) idx_score_fp8_kernel<1><<<gs, 128, 0, st>>>(qs, rowpos0, Tq, Gmax, K.k8, K.ks, ws->mode, ws->thr, ws->cand_cnt, ws->cand_idx, ws->cand_sc);
+            else if (Tq <= 2) idx_score_fp8_kernel<2><<<gs, 128, 0, st>>>(qs, rowpos0, Tq, Gmax, K.k8, K.ks, ws->mode, ws->thr, ws->cand_cnt, ws->cand_idx, ws->cand_sc);
+            else if (Tq <= 4) idx_score_fp8_kernel<4><<<gs, 128, 0, st>>>(qs, rowpos0, Tq, Gmax, K.k8, K.ks, ws->mode, ws->thr, ws->cand_cnt, ws->cand_idx, ws->cand_sc);
+            else idx_score_fp8_kernel<8><<<gs, 128, 0, st>>>(qs, rowpos0, Tq, Gmax, K.k8, K.ks, ws->mode, ws->thr, ws->cand_cnt, ws->cand_idx, ws->cand_sc);
+        } else {
+            size_t smem = (size_t)Tq * IH * ID * 4 + 128 * 65 * 4;
+            idx_score_kernel<<<gs, 128, smem, st>>>(qs, rowpos0, Tq, Gmax, K, ws->mode, ws->thr, ws->cand_cnt,
+                                                    ws->cand_idx, ws->cand_sc);
+        }
         if (rerank) {
             idx_rescore_kernel<<<dim3(CAP / 128, Tq), 128, 0, st>>>(qidx, K.k16, ws->mode, ws->cand_cnt, ws->cand_idx,
                                                                    ws->cand_sc);
