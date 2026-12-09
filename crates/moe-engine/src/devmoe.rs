@@ -281,9 +281,19 @@ impl DevMoe {
 
     /// Host side of one executed dispatch. `begin`: tokens of a new step (layer 0).
     pub fn submit(&mut self, layer: usize, x: &Hidden, out_f32: DevPtr, stream: &Stream, begin: Option<Vec<u32>>) -> Result<()> {
-        let t = x.n_tokens;
         // the CPU-result wait + add (after whatever the caller enqueued since the dispatch)
-        self.launch(layer, x, DevPtr::NULL, self.top_k, None, out_f32, 2, stream)?;
+        self.submit_wait(layer, x, out_f32, stream)?;
+        self.submit_host(layer, x, begin)
+    }
+
+    /// The wait + add kernel of one dispatch (graph-capturable; round 6 split of `submit`).
+    pub fn submit_wait(&mut self, layer: usize, x: &Hidden, out_f32: DevPtr, stream: &Stream) -> Result<()> {
+        self.launch(layer, x, DevPtr::NULL, self.top_k, None, out_f32, 2, stream)
+    }
+
+    /// Host hand-off of one executed dispatch (round 6 split of `submit`).
+    pub fn submit_host(&mut self, layer: usize, x: &Hidden, begin: Option<Vec<u32>>) -> Result<()> {
+        let t = x.n_tokens;
         self.seq[layer] = self.seq[layer].wrapping_add(1);
         let seq = self.seq[layer];
         let tx = self.tx.as_ref().ok_or_else(|| anyhow!("device dispatch service stopped"))?;

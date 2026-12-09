@@ -136,6 +136,8 @@ unsafe extern "C" {
     pub fn moe_kv_copy_blocks(jobs: *const u64, n: i32, bytes: i32, st: cudaStream_t) -> i32;
     pub fn moe_kv_sel_save(sel: *const i32, cnt: *const i32, sref: *mut i32, stat: *mut i32, selw: i32, st: cudaStream_t) -> i32;
     pub fn moe_kv_sref_reset(cnt: *mut i32, st: cudaStream_t) -> i32;
+    pub fn moe_kv_set_pos(slot: i32, pos: i32, bound: i32, st: cudaStream_t) -> i32;
+    pub fn moe_kv_set_bound(slot: i32, bound: i32) -> i32;
     pub fn moe_kv_idx16_to_fp8(k16: *const c_void, g0: i32, n: i32, keys8: *mut c_void, kscale: *mut f32, st: cudaStream_t) -> i32;
     pub fn moe_kv_copy_u64(dst: *mut u64, src: *const u64, n: i32, st: cudaStream_t) -> i32;
     pub fn moe_kv_scatter_u64(dst: *mut u64, pairs: *const u64, n: i32, st: cudaStream_t) -> i32;

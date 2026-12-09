@@ -166,6 +166,30 @@ impl MoeLayer for PredictiveMoe {
         l.small_calls += (n_tokens <= 4) as u64;
         Ok(())
     }
+    fn device_submit_host(&mut self, layer: usize, x: &Hidden) -> Result<bool> {
+        if self.dev.is_none() || !split_submit_on() {
+            return Ok(false);
+        }
+        let n_tokens = x.n_tokens;
+        let begin = if layer == 0 {
+            let mut st = self.step.lock();
+            st.new_step = false;
+            Some(st.tokens.clone())
+        } else {
+            None
+        };
+        self.dev.as_mut().unwrap().submit_host(layer, x, begin)?;
+        let l = &mut self.local;
+        l.forwards += 1;
+        l.small_calls += (n_tokens <= 4) as u64;
+        Ok(true)
+    }
+    fn device_submit_wait(&mut self, layer: usize, x: &Hidden, out_f32: DevPtr, stream: &Stream) -> Result<()> {
+        match &mut self.dev {
+            Some(d) => d.submit_wait(layer, x, out_f32, stream),
+            None => anyhow::bail!("device dispatch not enabled"),
+        }
+    }
     fn device_flush(&mut self) -> Result<()> {
         if let Some(d) = &self.dev {
             d.drain(true)?;
@@ -488,6 +512,32 @@ impl FullAttention for SplitAttention {
         p.seconds += t.elapsed().as_secs_f64();
         Ok(())
     }
+    fn graph_prepare(&mut self, seq: SeqId, layer: usize, pos0: usize, t: usize, stream: &Stream) -> Result<Option<u64>> {
+        let (m, q) = self.ids(seq)?;
+        match (&mut self.mtp, q) {
+            (Some(mt), Some(q)) if layer == self.mtp_layer => mt.a().graph_prepare(q, layer, pos0, t, stream),
+            _ => self.main.a().graph_prepare(m, layer, pos0, t, stream),
+        }
+    }
+    fn graph_enqueue(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, out: DevPtr, stream: &Stream) -> Result<()> {
+        let (m, q) = self.ids(seq)?;
+        match (&mut self.mtp, q) {
+            (Some(mt), Some(q)) if layer == self.mtp_layer => mt.a().graph_enqueue(q, layer, x, pos0, out, stream),
+            _ => self.main.a().graph_enqueue(m, layer, x, pos0, out, stream),
+        }
+    }
+    fn graph_finish(&mut self, seq: SeqId, layer: usize, stream: &Stream) -> Result<()> {
+        let t = Instant::now();
+        let (m, q) = self.ids(seq)?;
+        match (&mut self.mtp, q) {
+            (Some(mt), Some(q)) if layer == self.mtp_layer => mt.a().graph_finish(q, layer, stream)?,
+            _ => self.main.a().graph_finish(m, layer, stream)?,
+        }
+        let mut p = self.probe.lock();
+        p.calls += 1;
+        p.seconds += t.elapsed().as_secs_f64();
+        Ok(())
+    }
     fn create_seq(&mut self) -> Result<SeqId> {
         let m = self.main.a().create_seq()?;
         let q = match &mut self.mtp {
@@ -545,6 +595,15 @@ impl FullAttention for SharedAttn {
     fn forward_multi(&mut self, layer: usize, items: &[moe_api::AttnItem], stream: &Stream) -> Result<()> {
         self.0.lock().forward_multi(layer, items, stream)
     }
+    fn graph_prepare(&mut self, seq: SeqId, layer: usize, pos0: usize, t: usize, stream: &Stream) -> Result<Option<u64>> {
+        self.0.lock().graph_prepare(seq, layer, pos0, t, stream)
+    }
+    fn graph_enqueue(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, out: DevPtr, stream: &Stream) -> Result<()> {
+        self.0.lock().graph_enqueue(seq, layer, x, pos0, out, stream)
+    }
+    fn graph_finish(&mut self, seq: SeqId, layer: usize, stream: &Stream) -> Result<()> {
+        self.0.lock().graph_finish(seq, layer, stream)
+    }
     fn create_seq(&mut self) -> Result<SeqId> {
         self.0.lock().create_seq()
     }
@@ -595,4 +654,11 @@ impl CpuExpertBackend for InlineSmallCpu {
             self.inner.submit(job)
         }
     }
+}
+
+/// Round 6 (MOE_SPLIT_SUBMIT=0 disables): the CPU-miss wait kernel of a layer is enqueued by the model at the
+/// start of the next layer's graph instead of right after the host hand-off.
+fn split_submit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MOE_SPLIT_SUBMIT").is_ok_and(|v| v == "0"))
 }

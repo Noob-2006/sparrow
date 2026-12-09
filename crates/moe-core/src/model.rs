@@ -283,6 +283,9 @@ struct SeqState {
     rope_delta: i64,
     /// rotary (t, h, w) position of the last token (MTP shadow pass at the next forward)
     last_rope: [i64; 3],
+    /// round 6: rotary positions of the hist rows (hist_start..; empty: unknown). A rollback into the last chunk
+    /// takes the kept last token's position from here (last_rope was the rejected row's position before)
+    rope_hist: Vec<[i64; 3]>,
 }
 
 // ------------------------------------------------------------------ workspace
@@ -495,6 +498,11 @@ struct Engine {
     graphs: HashMap<(usize, usize, usize, usize, bool, bool), (crate::graph::GraphExec, bool)>,
     /// graph capture failed once: stay on plain launches
     graphs_broken: bool,
+    /// round 6: the current full-attention layer runs the KV backend's graph path (prepared, finish pending)
+    attn_graph: bool,
+    /// round 6: GPU tail of the previous layer (CPU-miss wait, shared combine, inject) not enqueued yet; the next
+    /// layer puts it at the start of its graph
+    tail: Option<Tail>,
     /// this pass dispatches the routed experts on the device (`MoeLayer::device_dispatch`)
     dev_on: bool,
     /// rotary (t, h, w) positions of the rows of the current pass (used when `LayerCtx::rope_off` is set)
@@ -596,6 +604,29 @@ pub struct Qwen4Model {
 }
 
 /// Where a decoder layer gets its state from.
+/// Round 6: deferred end of a decode layer (see Engine::tail).
+#[derive(Clone, Copy)]
+struct Tail {
+    layer: usize,
+    t: usize,
+    /// moe_back's result: the shared expert output still has to be combined by the inject
+    combine_left: bool,
+    /// the shared expert still has to be combined by moe_combine (neither done in the graph nor folded)
+    combine_now: bool,
+    norm: Option<DevPtr>,
+}
+
+impl Tail {
+    fn sig(&self) -> usize {
+        1 | (self.layer << 1) | ((self.combine_left as usize) << 12) | ((self.combine_now as usize) << 13) | ((self.norm.map_or(0, |p| p.0 as usize) & 0xffff_ffff) << 16)
+    }
+}
+
+fn split_tail_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MOE_SPLIT_SUBMIT").is_ok_and(|v| v == "0"))
+}
+
 struct LayerCtx {
     layer: usize,
     attn_seq: SeqId,
@@ -1069,6 +1100,10 @@ impl Engine {
 
     fn layer_inner(&mut self, lw: &LayerW, st: &SeqState, c: &LayerCtx, next_norm: Option<DevPtr>) -> Result<()> {
         let (t, l0) = (c.t, c.pos0);
+        let mut tail = self.tail.take();
+        if tail.is_some() && lw.ple.is_some() {
+            self.emit_tail(tail.take().unwrap())?;
+        }
         if let Some(p) = &lw.ple {
             let pi = self.ple_index[c.layer].ok_or_else(|| anyhow!("ple index"))?;
             let x = self.ws.x.ptr();
@@ -1078,21 +1113,40 @@ impl Engine {
                 self.ple_batch(p, pi, x, t)?;
             }
         }
-        let graph_ok = self.opts.graphs
+        let graph_base = self.opts.graphs
             && !self.graphs_broken
             && (if self.brows.is_empty() { self.dl_on } else { self.bgraph })
             && self.opts.fused
             && t <= 8
-            && lw.ple.is_none()
-            && matches!(lw.mixer, Mixer::Linear(_));
+            && lw.ple.is_none();
+        // round 6: full-attention layers of a solo decode step replay a graph too when the KV backend can
+        // enqueue the step's kernels without host work (its host part runs here, outside the graph)
+        let attn_key = if graph_base && self.brows.is_empty() && c.rope_off.is_none() && matches!(lw.mixer, Mixer::Full) {
+            self.attn.graph_prepare(c.attn_seq, c.layer, l0, t, &self.stream)?
+        } else {
+            None
+        };
+        let graph_ok = graph_base && (matches!(lw.mixer, Mixer::Linear(_)) || attn_key.is_some());
+        if !graph_ok {
+            if let Some(tl) = tail.take() {
+                self.emit_tail(tl)?;
+            }
+        } else if let Some(tl) = &tail {
+            // the state the graph's own part starts from (the tail's inject decides it)
+            self.xn_ready = tl.norm.is_some();
+        }
+        let tsig = tail.map_or(0, |tl| tl.sig());
+        self.attn_graph = attn_key.is_some();
         let shared_done = if graph_ok {
             // batched steps: the per-sequence state pointers / positions live in the BatchSeq table, so the
             // graph depends only on the row layout (bsig); usize::MAX marks the batched variant
-            let key = if self.brows.is_empty() {
+            let key = if let Some(ak) = attn_key {
+                (c.layer, t, c.keep ^ (tsig << 8), ak as usize, self.xn_ready, self.dev_on)
+            } else if self.brows.is_empty() {
                 (
                     c.layer,
                     t,
-                    c.keep,
+                    c.keep ^ (tsig << 8),
                     // the graph bakes in both state rings of the sequence: key on both addresses (a freed and
                     // re-created sequence can get the same conv ring back but a different DeltaNet state ring)
                     graph_seq_key(st),
@@ -1110,18 +1164,28 @@ impl Engine {
                 let xn0 = self.xn_ready;
                 crate::graph::begin(&self.stream)?;
                 self.capturing = true;
-                let r = self.layer_front(lw, st, c);
+                let r = match tail {
+                    Some(tl) => self.emit_tail(tl).and_then(|_| self.layer_front(lw, st, c)),
+                    None => self.layer_front(lw, st, c),
+                };
                 self.capturing = false;
                 let ex = crate::graph::end(&self.stream, r.is_ok())?;
                 match (ex, r) {
                     (Some(g), Ok(sd)) => {
                         g.launch(&self.stream)?;
+                        if attn_key.is_some() {
+                            // an older position bucket / buffer set of this layer is not replayed again
+                            self.graphs.retain(|k, _| !(k.0 == key.0 && k.1 == key.1 && k.3 != key.3));
+                        }
                         self.graphs.insert(key, (g, sd));
                         sd
                     }
                     _ => {
                         self.graphs_broken = true;
                         self.xn_ready = xn0;
+                        if let Some(tl) = tail {
+                            self.emit_tail(tl)?;
+                        }
                         self.layer_front(lw, st, c)?
                     }
                 }
@@ -1129,7 +1193,18 @@ impl Engine {
         } else {
             self.layer_front(lw, st, c)?
         };
+        if self.attn_graph {
+            self.attn_graph = false;
+            self.attn.graph_finish(c.attn_seq, c.layer, &self.stream)?;
+        }
         let folded = self.dev_on && shared_dev(&lw.moe, self.opts.fused && t <= 8).is_some();
+        if self.dev_on && self.opts.fused && t <= 8 && self.brows.is_empty() && split_tail_on() && self.opts.graphs && !self.graphs_broken {
+            let hid = Hidden { ptr: self.ws.mixed.ptr(), n_tokens: t, dim: self.d.h };
+            if self.moe.device_submit_host(c.layer, &hid)? {
+                self.tail = Some(Tail { layer: c.layer, t, combine_left: shared_done, combine_now: !shared_done && !folded, norm: next_norm });
+                return Ok(());
+            }
+        }
         let combine_left = self.moe_back(c.layer, t, shared_done, folded)?;
         let d = &self.d;
         let fused = self.opts.fused && t <= 8;
@@ -1151,6 +1226,41 @@ impl Engine {
             self.xn_ready = next_norm.is_some();
         } else {
             gpu::hc_inject(self.ws.x.ptr(), Some(self.ws.blk_f.ptr()), None, d.h, self.ws.raw.ptr(), d.ns, d.h, d.ns, t, &self.stream)?;
+        }
+        Ok(())
+    }
+
+    /// Round 6: enqueue a deferred layer end (graph-capturable): CPU-miss wait + add, shared combine, inject.
+    fn emit_tail(&mut self, tl: Tail) -> Result<()> {
+        let d = &self.d;
+        let s = &self.stream;
+        let hid = Hidden { ptr: self.ws.mixed.ptr(), n_tokens: tl.t, dim: d.h };
+        self.moe.device_submit_wait(tl.layer, &hid, self.ws.blk_f.ptr(), s)?;
+        if tl.combine_now {
+            gpu::moe_combine(self.ws.blk_f.ptr(), self.ws.sh_o.ptr(), d.h, self.ws.sg.ptr(), 1, d.h, tl.t, s)?;
+        }
+        let a = gpu::InjectArgs {
+            x: self.ws.x.ptr(),
+            y_f: Some(self.ws.blk_f.ptr()),
+            y_b: None,
+            ldy: d.h,
+            shared: if tl.combine_left { Some((self.ws.sh_o.ptr(), d.h, self.ws.sg.ptr(), 1)) } else { None },
+            raw: self.ws.raw.ptr(),
+            ldr: d.ns,
+            h: d.h,
+            ns: d.ns,
+            t: tl.t,
+            norm: tl.norm.map(|w| (w, d.eps, self.ws.xn.ptr())),
+        };
+        gpu::hc_inject_norm(&a, s)?;
+        self.xn_ready = tl.norm.is_some();
+        Ok(())
+    }
+
+    /// Enqueue a pending deferred layer end (before anything else reads X / XN).
+    fn flush_tail(&mut self) -> Result<()> {
+        if let Some(tl) = self.tail.take() {
+            self.emit_tail(tl)?;
         }
         Ok(())
     }
@@ -1183,6 +1293,10 @@ impl Engine {
                 if !multi.is_empty() {
                     self.attn.forward_multi(c.layer, &multi, &self.stream)?;
                 }
+            }
+            Mixer::Full if self.attn_graph => {
+                let hid = Hidden { ptr: self.ws.mixed.ptr(), n_tokens: t, dim: self.d.h };
+                self.attn.graph_enqueue(c.attn_seq, c.layer, &hid, l0, self.ws.blk_b.ptr(), &self.stream)?;
             }
             Mixer::Full => {
                 let hid = Hidden { ptr: self.ws.mixed.ptr(), n_tokens: t, dim: self.d.h };
@@ -1367,6 +1481,7 @@ impl Engine {
         let ctx = self.mtp_ctx(st, pos0, t, rope);
         self.xn_ready = false;
         self.layer(&m.layer, st, &ctx, Some(m.mixer.norm.ptr()))?;
+        self.flush_tail()?;
         self.final_mix(&m.mixer, t)?;
         Ok(())
     }
@@ -1505,7 +1620,7 @@ impl Qwen4Model {
         }
         Ok(Self {
             w,
-            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), defer_argmax: false, argmax_pending: 0, argmax_ev: Event::new()?, pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, draft_q4: None, want_draft_p: false, last_draft_p: 0.0, drafting: false, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
+            e: Engine { cfg, d, opts, stream, ws: ws_buf, attn, moe, ngram, lin_index, ple_index, n_lin, n_ple, last_routing: Vec::new(), xn_ready: false, route_ev: Event::new()?, dl_on: false, capturing: false, graphs: HashMap::new(), graphs_broken: false, attn_graph: false, tail: None, dev_on: false, rope: Vec::new(), pf: None, argmax_mode: false, argmax_out: Vec::new(), defer_argmax: false, argmax_pending: 0, argmax_ev: Event::new()?, pin_argmax: PinnedBuffer::new(LOGIT_ROWS * 4)?, draft_rows: 0, draft: None, draft_q4: None, want_draft_p: false, last_draft_p: 0.0, drafting: false, brows: Vec::new(), bd: DeviceBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, pin_bd: PinnedBuffer::new(MAX_BATCH_ROWS * std::mem::size_of::<gpu::BatchSeq>())?, bsig: 0, bgraph: false, ple_pending: Vec::new() },
             seqs: HashMap::new(),
             next_seq: 1,
         })
@@ -1555,13 +1670,23 @@ impl Qwen4Model {
         }
         e.attn.truncate(mseq, pos)?;
         let src = hidden.ptr.offset((hidden.n_tokens - 1) * hs * 2);
-        memcpy_d2d(e.ws.mh_in.ptr(), src, hs * 2, &e.stream)?;
+        if small_copy_kernel() && (src.0 | e.ws.mh_in.ptr().0) & 15 == 0 {
+            gpu::copy_raw(e.ws.mh_in.ptr().as_mut_ptr::<u8>(), src.as_ptr::<u8>(), hs * 2, &e.stream)?;
+        } else {
+            memcpy_d2d(e.ws.mh_in.ptr(), src, hs * 2, &e.stream)?;
+        }
         st.mtp_chain = step + 1;
         let st = &self.seqs[&seq];
         let rope = if st.rope_delta != 0 { Some(vec![[pos as i64 + st.rope_delta; 3]]) } else { None };
         e.dev_on = e.opts.dev_moe && e.opts.fused && e.moe.device_capable(1);
+        // round 6: the MTP layer (full attention, no DeltaNet) replays a graph like the main decode layers
+        e.dl_on = e.opts.graphs && e.opts.fused && !e.graphs_broken && draft_graph_on();
         let r = e.mtp_rows(&self.w, st, &[next_token], pos, rope);
+        e.dl_on = false;
         e.dev_on = false;
+        if r.is_err() {
+            e.tail = None;
+        }
         r?;
         // multi_hidden = MTP streams before the final mixer (ws.x, f32) -> bf16
         gpu::f32_to_bf16(e.ws.x.ptr(), hs, hs, 1, e.ws.mtp_hid.ptr(), hs, &e.stream)?;
@@ -1824,6 +1949,7 @@ impl Qwen4Model {
             mtp_chain: 0,
             rope_delta: 0,
             last_rope: [0; 3],
+            rope_hist: Vec::new(),
         })
     }
 
@@ -1942,8 +2068,12 @@ impl Qwen4Model {
                 e.dl_on = false;
                 e.dev_on = false;
             }
+            if r.is_err() {
+                e.tail = None;
+            }
             r?;
         }
+        e.flush_tail()?;
         e.dl_on = false;
         e.dev_on = false;
         // hidden streams (bf16) of this chunk -> seq history buffer
@@ -1993,6 +2123,8 @@ impl Qwen4Model {
         st.mtp_ok = mtp_ok;
         st.mtp_chain = 0;
         st.last_rope = pos[t - 1];
+        st.rope_hist.clear();
+        st.rope_hist.extend_from_slice(&pos[..t]);
         memcpy_d2d(st.prev_h.ptr(), st.hist.ptr().offset((t - 1) * self.e.d.hs * 2), self.e.d.hs * 2, &self.e.stream)?;
         st.prev_valid = true;
         st.hist_start = l0;
@@ -2009,6 +2141,18 @@ impl Qwen4Model {
         }
         Ok(())
     }
+}
+
+/// Round 6 (MOE_ROPE_FIX=0 restores the old behaviour): rollback restores the kept token's rotary position.
+fn rope_fix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MOE_ROPE_FIX").is_ok_and(|v| v == "0"))
+}
+
+/// Round 6 (MOE_DRAFT_GRAPH=0 disables): graph replay of the MTP draft layer.
+fn draft_graph_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MOE_DRAFT_GRAPH").is_ok_and(|v| v == "0"))
 }
 
 /// Round 4 (MOE_SMALL_MEMCPY=1 restores memcpys): small decode uploads from pinned memory use a copy kernel.
@@ -2160,6 +2304,7 @@ impl Qwen4Model {
                 };
                 e.layer(&w.layers[l], sts[0], &ctx, next_norm).with_context(|| format!("layer {l} (batch of {})", items.len()))?;
             }
+            e.flush_tail()?;
             e.dev_on = false;
             // hidden streams (bf16) of all rows; per-sequence history copies
             gpu::f32_to_bf16(e.ws.x.ptr(), hs, hs, t, hid_out, hs, &e.stream)?;
@@ -2233,6 +2378,8 @@ impl Qwen4Model {
                 st.mtp_chain = 0;
                 let lp = (l0 + n - 1) as i64 + st.rope_delta;
                 st.last_rope = [lp; 3];
+                st.rope_hist.clear();
+                st.rope_hist.extend((l0..l0 + n).map(|p| [p as i64 + st.rope_delta; 3]));
                 gpu::copy_raw(st.prev_h.ptr().as_mut_ptr::<u8>(), hid_out.offset((r0 + n - 1) * hs * 2).as_ptr::<u8>(), hs * 2, &self.e.stream)?;
                 st.prev_valid = true;
                 st.hist_start = l0;
@@ -2348,6 +2495,9 @@ impl CausalLm for Qwen4Model {
             let hs = self.e.d.hs;
             memcpy_d2d(st.prev_h.ptr(), st.hist.ptr().offset((len - 1 - st.hist_start) * hs * 2), hs * 2, &self.e.stream)?;
             st.prev_valid = true;
+            if st.rope_hist.len() == st.hist_n && rope_fix_on() {
+                st.last_rope = st.rope_hist[len - 1 - st.hist_start];
+            }
         } else {
             st.prev_valid = false;
         }

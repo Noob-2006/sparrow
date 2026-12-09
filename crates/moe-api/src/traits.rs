@@ -86,6 +86,19 @@ pub trait MoeLayer: Send {
         let _ = (layer, x, out_f32, stream);
         Ok(())
     }
+    /// Split form of `device_submit` (ADDED round 6): `device_submit_host` does only the host hand-off and returns
+    /// true when supported; the caller then enqueues `device_submit_wait` for that layer later on the same stream
+    /// (e.g. at the start of the next captured graph), before any other use of `out_f32`. false: call
+    /// `device_submit` instead (default).
+    fn device_submit_host(&mut self, layer: usize, x: &Hidden) -> Result<bool> {
+        let _ = (layer, x);
+        Ok(false)
+    }
+    /// The wait for / add of the CPU-computed misses of `layer` (graph-capturable). See `device_submit_host`.
+    fn device_submit_wait(&mut self, layer: usize, x: &Hidden, out_f32: DevPtr, stream: &Stream) -> Result<()> {
+        let _ = (layer, x, out_f32, stream);
+        anyhow::bail!("device_submit_wait not supported")
+    }
     /// Wait until the host side of every submitted device dispatch is finished (call after the stream
     /// synchronized); reports errors of the asynchronous host work.
     fn device_flush(&mut self) -> Result<()> {
@@ -140,6 +153,23 @@ pub trait FullAttention: Send {
         for it in items {
             self.forward(it.seq, layer, it.x, it.pos0, it.out, stream)?;
         }
+        Ok(())
+    }
+    /// Graph-replayable decode step (ADDED round 6). `graph_prepare` does the host work of a `forward` of `t`
+    /// text tokens at pos0 and returns a key when the step's kernels can be enqueued by `graph_enqueue` with no
+    /// host work or sync (so the caller may capture them into a CUDA graph and replay that graph for later steps
+    /// with an equal key). After Some, the caller enqueues the kernels (`graph_enqueue`, or a replay of a graph
+    /// captured from it under the same key), then calls `graph_finish`. None: use `forward` (default: never).
+    fn graph_prepare(&mut self, seq: SeqId, layer: usize, pos0: usize, t: usize, stream: &Stream) -> Result<Option<u64>> {
+        let _ = (seq, layer, pos0, t, stream);
+        Ok(None)
+    }
+    fn graph_enqueue(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, out: DevPtr, stream: &Stream) -> Result<()> {
+        let _ = (seq, layer, x, pos0, out, stream);
+        anyhow::bail!("graph_enqueue not supported")
+    }
+    fn graph_finish(&mut self, seq: SeqId, layer: usize, stream: &Stream) -> Result<()> {
+        let _ = (seq, layer, stream);
         Ok(())
     }
 }

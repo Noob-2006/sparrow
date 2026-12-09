@@ -386,6 +386,8 @@ impl Qwen4Model {
         st.mtp_ok = mtp_ok;
         st.mtp_chain = 0;
         st.last_rope = pos[n - 1];
+        st.rope_hist.clear();
+        st.rope_hist.extend_from_slice(&pos[n - hn..n]);
         memcpy_d2d(st.prev_h.ptr(), st.hist.ptr().offset((hn - 1) * hs * 2), hs * 2, &self.e.stream)?;
         st.prev_valid = true;
         st.hist_start = l0 + n - hn;

@@ -46,6 +46,9 @@ pub const SELW: usize = 512;
 pub const RING: usize = 4096;
 pub const PROJ_W: usize = 9856;
 const MAX_TQ: usize = 8;
+/// round 6 graph path: kv.cu CAP (candidate cap, groups) and PS (threshold samples per row)
+const CAP_GROUPS: usize = 4096;
+const PS_SAMPLES: usize = 2048;
 /// Most split-K partitions of one decode row's selected tokens (attn_kernel grid z).
 pub(crate) const MAX_SPLIT: usize = 64;
 
@@ -245,6 +248,41 @@ struct Seq {
     /// MRoPE rotary position (t,h,w) of every group's first token; None while all positions equal the cache
     /// index (text). Shared by all layers (they see the same positions).
     gpos: Option<Vec<[i32; 3]>>,
+    /// round 6: device position slot of the graph-replayable decode path (-1: none) and the position last written
+    kslot: i32,
+    kpos: i64,
+}
+
+/// Round 6: process-wide allocator of the device position slots (moe-kv's g_kvpos array).
+static KV_SLOTS: std::sync::Mutex<[bool; 256]> = std::sync::Mutex::new([false; 256]);
+fn kslot_alloc() -> i32 {
+    let mut m = KV_SLOTS.lock().unwrap();
+    match m.iter().position(|&u| !u) {
+        Some(i) => {
+            m[i] = true;
+            i as i32
+        }
+        None => -1,
+    }
+}
+fn kslot_free(i: i32) {
+    if i >= 0 {
+        KV_SLOTS.lock().unwrap()[i as usize] = false;
+    }
+}
+fn graph_attn_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("MOE_ATTN_GRAPH").is_ok_and(|v| v == "0")
+            && std::env::var_os("MOE_IDX_THRESH_OLD").is_none()
+            && std::env::var_os("MOE_KV_SYNC").is_none()
+    })
+}
+/// grid-sizing bucket of the graph path (tokens): graphs are re-captured when the position crosses one
+/// (MOE_GRAPH_BUCKET overrides, for tests)
+fn graph_bucket() -> usize {
+    static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *B.get_or_init(|| std::env::var("MOE_GRAPH_BUCKET").ok().and_then(|v| v.parse().ok()).filter(|&b| b >= 8).unwrap_or(8192))
 }
 
 /// Decode-row buffers of one `forward_multi` item (MAX_TQ rows): the select output and the post-kernel q / gate the
@@ -451,6 +489,10 @@ pub struct SparseAttention {
     raw_free: Vec<u32>,
     /// idx_shadow workspace: selection + count of the FP8 copy (device), host read-back of both selections
     shadow_ws: Option<(DeviceBuffer, DeviceBuffer, PinnedBuffer)>,
+    /// round 6: position encoding of the kernels being enqueued (graph path: -(slot+1)) and the host state of
+    /// the prepared graph step (seq, layer, t, pos0, chunk state)
+    genc: Option<i32>,
+    gpend: Option<(SeqId, usize, usize, usize, ChunkState)>,
     /// pinned ring for block-table updates (copied by a kernel), its device address, write offset (entries)
     /// and the in-flight uses (start, end, event)
     tab_ring: PinnedBuffer,
@@ -580,6 +622,8 @@ impl SparseAttention {
             raw_owner: vec![None; RAW_STAGE],
             raw_free: (0..RAW_STAGE as u32).rev().collect(),
             shadow_ws: None,
+            genc: None,
+            gpend: None,
             hot_bytes,
             block_bytes: hot_bytes + RAW_BYTES,
             kb: kb as i32,
@@ -1290,6 +1334,13 @@ impl SparseAttention {
 
     /// projections, cache writes, indexer keys and the top-k selection of one chunk (into ws.sel / ws.sel_cnt)
     fn chunk_pre(&mut self, seq: SeqId, li: usize, x: DevPtr, t: usize, pos0: usize, s: &Stream) -> Result<ChunkState> {
+        let st = self.pre_host(seq, li, t, pos0, s)?;
+        self.pre_kernels(seq, li, x, t, pos0, s)?;
+        Ok(st)
+    }
+
+    /// host part of chunk_pre: pending promotions, warm-start reset, statistics read, tail blocks, table upload
+    fn pre_host(&mut self, seq: SeqId, li: usize, t: usize, pos0: usize, s: &Stream) -> Result<ChunkState> {
         self.apply_pending(seq, li, s, false)?;
         {
             let sl = &mut self.seqs.get_mut(&seq).unwrap().layers[li];
@@ -1332,7 +1383,13 @@ impl SparseAttention {
             }
         }
         self.flush_tables(s)?;
+        Ok(ChunkState { b0, b1, prev_groups })
+    }
 
+    /// kernel part of chunk_pre (graph-capturable when self.genc is set)
+    fn pre_kernels(&mut self, seq: SeqId, li: usize, x: DevPtr, t: usize, pos0: usize, s: &Stream) -> Result<()> {
+        let genc = self.genc;
+        let pe = genc.unwrap_or(pos0 as i32);
         let w = &self.weights[li];
         let sl = &self.seqs[&seq].layers[li];
         let (k8, ks, k16) = Self::idx_ptrs(sl);
@@ -1341,10 +1398,10 @@ impl SparseAttention {
         w.qkvi.run(x, t, ws.proj.ptr(), PROJ_W, s)?;
         ck(
             unsafe {
-                ffi::moe_kv_post(
+                    ffi::moe_kv_post(
                     ws.proj.ptr().as_ptr(),
                     t as i32,
-                    pos0 as i32,
+                    pe,
                     self.inv_freq.ptr().as_ptr(),
                     self.rope.attention_scaling,
                     w.q_norm().as_ptr(),
@@ -1373,8 +1430,8 @@ impl SparseAttention {
                 ffi::moe_kv_compress(
                     sl.ring.ptr().as_ptr(),
                     (RING - 1) as i32,
-                    g_old as i32,
-                    (g_new - g_old) as i32,
+                    if genc.is_some() { pe } else { g_old as i32 },
+                    if genc.is_some() { t as i32 } else { (g_new - g_old) as i32 },
                     self.inv_freq.ptr().as_ptr(),
                     self.rope.attention_scaling,
                     w.ik_norm().as_ptr(),
@@ -1464,11 +1521,11 @@ impl SparseAttention {
             };
             ck(
                 unsafe {
-                    ffi::moe_kv_select(
+                        ffi::moe_kv_select(
                         ws.qidx.ptr().offset(r0 * 512 * 4).as_ptr(),
                         ws.qrot.ptr().offset(r0 * 512 * 4).as_ptr(),
                         tq as i32,
-                        (pos0 + r0) as i32,
+                        if genc.is_some() { pe } else { (pos0 + r0) as i32 },
                         sk8.as_ptr(),
                         sks.as_ptr(),
                         k16.as_ptr(),
@@ -1489,14 +1546,13 @@ impl SparseAttention {
         if self.opts.idx_shadow > 0 && redo.is_none() && fp8 == 0 && t <= MAX_TQ {
             self.shadow_select(seq, li, t, pos0, g_old, g_new, s)?;
         }
-        Ok(ChunkState { b0, b1, prev_groups })
+        Ok(())
     }
 
     /// attention over the selection in ws.sel (staging NVMe-only blocks first), o_proj, write-back, promotions.
     /// `host_sel`: the selection rows already read back to the host (t * SELW entries, then t counts).
     #[allow(clippy::too_many_arguments)]
     fn chunk_post(&mut self, seq: SeqId, li: usize, t: usize, pos0: usize, out: DevPtr, s: &Stream, st: ChunkState, host_sel: Option<Vec<i32>>) -> Result<()> {
-        let ChunkState { b0, b1, prev_groups } = st;
         let sl = &self.seqs[&seq].layers[li];
 
         // cold blocks among the selection must be staged before attention
@@ -1546,13 +1602,18 @@ impl SparseAttention {
         } else {
             self.launch_attention(seq, li, 0, t, t, pos0, s)?;
         }
+        self.post_kernels(seq, li, t, out, promo_groups.is_none(), s)?;
+        self.post_host(seq, li, t, pos0, s, st, promo_groups)
+    }
 
+    /// o_proj and the warm-start save (graph-capturable)
+    fn post_kernels(&mut self, seq: SeqId, li: usize, t: usize, out: DevPtr, stat_copy: bool, s: &Stream) -> Result<()> {
         let sl = &self.seqs[&seq].layers[li];
         let ws = &self.ws;
         self.weights[li].o.run(ws.attn.ptr(), t, out, self.cfg.hidden_size, s)?;
         // remember the last row's selection as next step's warm start; without a sync read-back also a
         // zero-copy copy into pinned memory for the promotion statistics (consumed at the next step)
-        let stat = if promo_groups.is_none() { sl.stat_dev as *mut i32 } else { std::ptr::null_mut() };
+        let stat = if stat_copy { sl.stat_dev as *mut i32 } else { std::ptr::null_mut() };
         ck(
             unsafe {
                 ffi::moe_kv_sel_save(
@@ -1566,6 +1627,14 @@ impl SparseAttention {
             },
             "moe_kv_sel_save",
         )?;
+        Ok(())
+    }
+
+    /// host part after the kernels: statistics event, length, write-backs, promotions
+    #[allow(clippy::too_many_arguments)]
+    fn post_host(&mut self, seq: SeqId, li: usize, t: usize, pos0: usize, s: &Stream, st: ChunkState, promo_groups: Option<Vec<i32>>) -> Result<()> {
+        let ChunkState { b0, b1, prev_groups } = st;
+        let sl = &self.seqs[&seq].layers[li];
         if promo_groups.is_none() {
             sl.stat_ev.record(s)?;
         }
@@ -1618,6 +1687,12 @@ impl SparseAttention {
         let a = sl.sh_n.min(g_old);
         let k16 = sl.idx16.as_ref().unwrap().ptr();
         let (p8, ps) = (sl.sh8.as_ref().unwrap().ptr(), sl.shs.as_ref().unwrap().ptr());
+        if let Some(pe) = self.genc {
+            // graph path (pre-checked: sh_n >= g_old, FP8 copy): groups g_old..g_new from the device position
+            let tt = self.gpend.as_ref().map_or(0, |g| g.2) as i32;
+            ck(unsafe { ffi::moe_kv_idx16_to_fp8(k16.as_ptr(), pe, tt, p8.as_mut_ptr(), ps.as_mut_ptr(), s.raw()) }, "moe_kv_idx16_to_fp8")?;
+            return Ok((p8, ps));
+        }
         if g_new > a {
             if tq4 {
                 ck(unsafe { ffi::moe_kv_idx16_to_tq4(k16.as_ptr(), a as i32, (g_new - a) as i32, p8.as_mut_ptr(), ps.as_mut_ptr(), s.raw()) }, "moe_kv_idx16_to_tq4")?;
@@ -1727,6 +1802,10 @@ impl SparseAttention {
         let ws = &self.ws;
         let n = r1 - r0;
         let nsplit = decode_splits(t, n) as i32;
+        let pe = match self.genc {
+            Some(e) => e,
+            None => (pos0 + r0) as i32,
+        };
         let qoff = r0 * 4096 * 2;
         let mut table = sl.table.ptr();
         let mut glocal: *const u64 = std::ptr::null();
@@ -1890,7 +1969,7 @@ impl SparseAttention {
                     ws.sel.ptr().offset(r0 * SELW * 4).as_ptr(),
                     ws.sel_cnt.ptr().offset(r0 * 4).as_ptr(),
                     n as i32,
-                    (pos0 + r0) as i32,
+                    pe,
                     table.as_ptr(),
                     1.0 / (self.cfg.head_dim as f32).sqrt(),
                     nsplit,
@@ -2707,6 +2786,100 @@ impl SparseAttention {
 }
 
 impl SparseAttention {
+    /// Round 6: host part of a graph-replayable decode step (see FullAttention::graph_prepare).
+    pub fn graph_prepare_impl(&mut self, seq: SeqId, layer: usize, pos0: usize, t: usize, s: &Stream) -> Result<Option<u64>> {
+        self.gpend = None;
+        if !graph_attn_on() || t == 0 || t > MAX_TQ || t > self.opts.chunk {
+            return Ok(None);
+        }
+        let li = self.li(layer)?;
+        let Some(sq) = self.seqs.get(&seq) else { return Ok(None) };
+        let sl = &sq.layers[li];
+        let fp8 = self.idx_fmt();
+        let ok = sq.kslot >= 0
+            && sq.gpos.is_none()
+            && sl.len == pos0
+            && pos0 + t <= self.opts.max_context
+            && sl.n_cold == 0
+            && self.opts.kv_format == KvFormat::Fp8
+            && self.opts.idx_rerank
+            && fp8 == 0
+            && !self.opts.idx_copy_tq4
+            && self.opts.idx_shadow == 0
+            && !self.need_qrot()
+            && (pos0 + t) / 4 > CAP_GROUPS
+            && self.ws.gstride >= PS_SAMPLES + SELW
+            && sl.sh8.is_some()
+            && sl.sh_n >= pos0 / 4;
+        if !ok {
+            return Ok(None);
+        }
+        let st = self.pre_host(seq, li, t, pos0, s)?;
+        let (g_old, g_new) = (pos0 / 4, (pos0 + t) / 4);
+        // FP8 scan copy: buffers sized now (outside the graph); the graph converts groups g_old..g_new
+        let gcap = self.seqs[&seq].layers[li].gcap;
+        if self.seqs[&seq].layers[li].sh_cap < gcap {
+            self.genc = None;
+            self.ensure_fp8_copy(seq, li, g_old, g_old, s)?;
+        }
+        let bk = graph_bucket();
+        let bound = ((pos0 + t) / bk + 1) * bk;
+        let sq = self.seqs.get_mut(&seq).unwrap();
+        let slot = sq.kslot;
+        ck(unsafe { ffi::moe_kv_set_bound(slot, bound as i32) }, "moe_kv_set_bound")?;
+        if sq.kpos != pos0 as i64 {
+            ck(unsafe { ffi::moe_kv_set_pos(slot, pos0 as i32, bound as i32, s.raw()) }, "moe_kv_set_pos")?;
+            sq.kpos = pos0 as i64;
+        }
+        let sl = &mut sq.layers[li];
+        sl.sh_n = g_new;
+        let (k8, ks, k16) = Self::idx_ptrs(sl);
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (li, t, bound, slot).hash(&mut h);
+        (
+            sl.table.ptr().0,
+            sl.ring.ptr().0,
+            k8.0,
+            ks.0,
+            k16.0,
+            sl.sh8.as_ref().map(|b| b.ptr().0),
+            sl.shs.as_ref().map(|b| b.ptr().0),
+            sl.sref.ptr().0,
+            sl.stat_dev,
+        )
+            .hash(&mut h);
+        self.gpend = Some((seq, li, t, pos0, st));
+        Ok(Some(h.finish() | 1))
+    }
+
+    /// Round 6: the kernels of the prepared step (no host work, no sync: capturable).
+    pub fn graph_enqueue_impl(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, out: DevPtr, s: &Stream) -> Result<()> {
+        let li = self.li(layer)?;
+        let (pseq, pli, t, ppos) = match &self.gpend {
+            Some(g) => (g.0, g.1, g.2, g.3),
+            None => bail!("graph_enqueue without graph_prepare"),
+        };
+        if pseq != seq || pli != li || t != x.n_tokens || ppos != pos0 {
+            bail!("graph_enqueue does not match graph_prepare");
+        }
+        let slot = self.seqs[&seq].kslot;
+        self.genc = Some(-(slot + 1));
+        let r = self.pre_kernels(seq, li, x.ptr, t, pos0, s).and_then(|_| self.launch_attention(seq, li, 0, t, t, pos0, s)).and_then(|_| self.post_kernels(seq, li, t, out, true, s));
+        self.genc = None;
+        r
+    }
+
+    /// Round 6: host part after the prepared step's kernels were enqueued (directly or as a graph replay).
+    pub fn graph_finish_impl(&mut self, seq: SeqId, layer: usize, s: &Stream) -> Result<()> {
+        let li = self.li(layer)?;
+        let Some((pseq, pli, t, pos0, st)) = self.gpend.take() else { bail!("graph_finish without graph_prepare") };
+        if pseq != seq || pli != li {
+            bail!("graph_finish does not match graph_prepare");
+        }
+        self.post_host(seq, li, t, pos0, s, st, None)
+    }
+
     /// Several sequences' decode rows through one layer (round 3, multi-sequence decode). All projections and
     /// selections are issued first, then at most ONE host sync reads back the selections of the sequences that have
     /// NVMe-only blocks, then the attention launches follow. Results equal calling `forward` per item in order.
@@ -2808,7 +2981,20 @@ impl FullAttention for SparseAttention {
     }
 
     fn forward(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, out: DevPtr, stream: &Stream) -> Result<()> {
+        self.gpend = None;
         self.forward_impl(seq, layer, x, pos0, None, out, stream)
+    }
+
+    fn graph_prepare(&mut self, seq: SeqId, layer: usize, pos0: usize, t: usize, stream: &Stream) -> Result<Option<u64>> {
+        self.graph_prepare_impl(seq, layer, pos0, t, stream)
+    }
+
+    fn graph_enqueue(&mut self, seq: SeqId, layer: usize, x: &Hidden, pos0: usize, out: DevPtr, stream: &Stream) -> Result<()> {
+        self.graph_enqueue_impl(seq, layer, x, pos0, out, stream)
+    }
+
+    fn graph_finish(&mut self, seq: SeqId, layer: usize, stream: &Stream) -> Result<()> {
+        self.graph_finish_impl(seq, layer, stream)
     }
 
     /// MRoPE: `pos0` is the cache index, `rope_pos[i]` the (t,h,w) rotary position of token i. Attention q/k,
@@ -2825,7 +3011,7 @@ impl FullAttention for SparseAttention {
         let id = self.next_seq;
         self.next_seq += 1;
         let layers = (0..self.layer_ids.len()).map(|_| self.new_layer()).collect::<Result<Vec<_>>>()?;
-        self.seqs.insert(id, Seq { layers, gpos: None });
+        self.seqs.insert(id, Seq { layers, gpos: None, kslot: kslot_alloc(), kpos: -1 });
         Ok(id)
     }
 
@@ -2848,7 +3034,9 @@ impl FullAttention for SparseAttention {
             }
         }
         self.dirty.retain(|(s, _)| *s != seq);
-        self.seqs.remove(&seq);
+        if let Some(sq) = self.seqs.remove(&seq) {
+            kslot_free(sq.kslot);
+        }
     }
 
     fn truncate(&mut self, seq: SeqId, len: usize) -> Result<()> {

@@ -37,6 +37,15 @@ typedef __nv_bfloat16 bf16;
 #define PROJ_I 9216
 #define PROJ_W 9856
 
+// Round 6 (graph-replayable decode attention): a negative position argument -(slot+1) means "read the position
+// from g_kvpos[slot]" (written by moe_kv_set_pos before the captured graph runs). Launchers size their grids
+// from h_kvbound[slot], an upper bound of the position the captured graph may see.
+#define KV_SLOTS 256
+__device__ int g_kvpos[KV_SLOTS];
+static int h_kvbound[KV_SLOTS];
+__device__ __forceinline__ int rpos_of(int p) { return p >= 0 ? p : g_kvpos[-p - 1]; }
+static inline int hpos_of(int p) { return p >= 0 ? p : h_kvbound[-p - 1]; }
+
 // ------------------------------------------------------------------------------------------------
 // helpers
 // ------------------------------------------------------------------------------------------------
@@ -454,6 +463,7 @@ __global__ void __launch_bounds__(256) post_kernel(const bf16* __restrict__ proj
                                                   bf16* __restrict__ ring, int ring_mask, const int* __restrict__ rpos, int kfmt,
                                                   int vfmt, float* __restrict__ qidx_rot) {
     int t = blockIdx.x;
+    pos0 = rpos_of(pos0);
     int p = pos0 + t;
     __shared__ float cs[ROT], sn[ROT];
     __shared__ float buf[8][HD];
@@ -541,7 +551,14 @@ __global__ void __launch_bounds__(256) post_kernel(const bf16* __restrict__ proj
 __global__ void __launch_bounds__(128) compress_kernel(const bf16* __restrict__ ring, int ring_mask, int g0,
                                                       const float* __restrict__ inv_freq, float mscale,
                                                       const bf16* iknw, float eps, uint8_t* keys8, float* kscale,
-                                                      bf16* keys16, int fp8, const int* __restrict__ gpos) {
+                                                      bf16* keys16, int fp8, const int* __restrict__ gpos, int gT) {
+    if (g0 < 0) {
+        // graph form: groups (p/4) .. ((p+T)/4 - 1) of position p
+        int p = rpos_of(g0);
+        int go = p >> 2;
+        if ((int)blockIdx.x >= ((p + gT) >> 2) - go) return;
+        g0 = go;
+    }
     int g = g0 + blockIdx.x;
     int d = threadIdx.x;
     __shared__ float cs[ROT], sn[ROT];
@@ -816,6 +833,7 @@ __global__ void __launch_bounds__(512) idx_thresh_kernel(const float* __restrict
                                                         const int* __restrict__ sref, const int* __restrict__ sref_cnt,
                                                         int* mode, float* thr, int* cand_cnt, RowState* st,
                                                         unsigned int* ghist) {
+    rowpos0 = rpos_of(rowpos0);
     int r = blockIdx.x;
     int tid = threadIdx.x;
     __shared__ float q[IH * ID];
@@ -882,6 +900,7 @@ __global__ void __launch_bounds__(512) idx_thresh_kernel(const float* __restrict
 __global__ void __launch_bounds__(128) idx_thr_sample_kernel(const float* __restrict__ qidx, int rowpos0, IdxKeys K,
                                                             const int* __restrict__ sref, const int* __restrict__ sref_cnt,
                                                             float* scratch, int Gstride) {
+    rowpos0 = rpos_of(rowpos0);
     const int r = blockIdx.y, tid = threadIdx.x;
     const int vis = vis_of(rowpos0, r);
     if (vis <= CAP) return;
@@ -908,6 +927,7 @@ __global__ void __launch_bounds__(128) idx_thr_sample_kernel(const float* __rest
 __global__ void __launch_bounds__(512) idx_thr_final_kernel(int rowpos0, const int* __restrict__ sref_cnt, int* mode,
                                                            float* thr, int* cand_cnt, RowState* st, unsigned int* ghist,
                                                            const float* __restrict__ scratch, int Gstride) {
+    rowpos0 = rpos_of(rowpos0);
     int r = blockIdx.x;
     int tid = threadIdx.x;
     __shared__ float red[16];
@@ -954,11 +974,13 @@ __global__ void __launch_bounds__(512) idx_thr_final_kernel(int rowpos0, const i
 __global__ void __launch_bounds__(128) idx_score_kernel(const float* __restrict__ qidx, int rowpos0, int Tq, int Gmax,
                                                        IdxKeys K, const int* __restrict__ mode, const float* __restrict__ thr,
                                                        int* cand_cnt, int* cand_idx, float* cand_sc) {
+    rowpos0 = rpos_of(rowpos0);
     extern __shared__ __align__(16) unsigned char smem[];
     float* q = reinterpret_cast<float*>(smem);
     uint32_t* kt = reinterpret_cast<uint32_t*>(smem + Tq * IH * ID * 4);
     int tid = threadIdx.x;
     int gbase = blockIdx.x * 128;
+    Gmax = vis_of(rowpos0, Tq - 1);
     __shared__ float s_lut[32];
     tq_lut_init(s_lut, 4, tid);
     // any active row?
@@ -1007,9 +1029,11 @@ __global__ void __launch_bounds__(128) idx_score_fp8_kernel(const float* __restr
                                                            const uint8_t* __restrict__ k8, const float* __restrict__ ks,
                                                            const int* __restrict__ mode, const float* __restrict__ thr,
                                                            int* cand_cnt, int* cand_idx, float* cand_sc) {
+    rowpos0 = rpos_of(rowpos0);
     __shared__ __align__(16) float q[NT * IH * ID];
     const int tid = threadIdx.x;
     const int gbase = blockIdx.x * 128;
+    Gmax = vis_of(rowpos0, Tq - 1);
     bool any = false;
     for (int r = 0; r < Tq; r++) any |= (mode[r] == 1 && gbase < vis_of(rowpos0, r));
     if (!any) return;
@@ -1075,6 +1099,7 @@ __global__ void __launch_bounds__(128) idx_score_fp8_kernel(const float* __restr
 __global__ void __launch_bounds__(1024) idx_select_kernel(int which, int rowpos0, int* mode, const int* __restrict__ cand_cnt,
                                                          const int* __restrict__ cand_idx, const float* __restrict__ cand_sc,
                                                          int* sel, int* sel_cnt) {
+    rowpos0 = rpos_of(rowpos0);
     extern __shared__ __align__(16) unsigned char smem[];
     unsigned int* keys = reinterpret_cast<unsigned int*>(smem);
     unsigned int* idx = keys + CAP;
@@ -1149,6 +1174,7 @@ __global__ void __launch_bounds__(1024) idx_select_kernel(int which, int rowpos0
 // ---- fallback: full scores, histogram refinement, gather ----
 __global__ void __launch_bounds__(128) idx_fb_score_kernel(const float* __restrict__ qidx, int rowpos0, int Gstride,
                                                           IdxKeys K, const int* __restrict__ mode, float* scratch) {
+    rowpos0 = rpos_of(rowpos0);
     int r = blockIdx.y;
     if (mode[r] != 2) return;
     int vis = vis_of(rowpos0, r);
@@ -1167,6 +1193,7 @@ __global__ void __launch_bounds__(128) idx_fb_score_kernel(const float* __restri
 __global__ void __launch_bounds__(256) idx_fb_hist_kernel(int round, int rowpos0, int Gstride, const int* __restrict__ mode,
                                                          const RowState* __restrict__ st, const float* __restrict__ scratch,
                                                          unsigned int* ghist) {
+    rowpos0 = rpos_of(rowpos0);
     int r = blockIdx.y;
     if (mode[r] != 2 || st[r].resolved) return;
     int vis = vis_of(rowpos0, r);
@@ -1260,6 +1287,7 @@ __global__ void __launch_bounds__(256) idx_fb_pick_kernel(int round, int* mode, 
 __global__ void __launch_bounds__(256) idx_fb_gather_kernel(int rowpos0, int Gstride, int* mode, const RowState* __restrict__ st,
                                                            const float* __restrict__ scratch, int* cand_cnt, int* cand_idx,
                                                            float* cand_sc) {
+    rowpos0 = rpos_of(rowpos0);
     int r = blockIdx.y;
     if (mode[r] != 2 || !st[r].resolved) return;
     int vis = vis_of(rowpos0, r);
@@ -1279,6 +1307,7 @@ __global__ void __launch_bounds__(256) idx_fb_gather_kernel(int rowpos0, int Gst
 __global__ void __launch_bounds__(1024) idx_fb_ordered_kernel(int rowpos0, int Gstride, const int* __restrict__ mode,
                                                              const RowState* __restrict__ st, const float* __restrict__ scratch,
                                                              int* sel, int* sel_cnt) {
+    rowpos0 = rpos_of(rowpos0);
     int r = blockIdx.x;
     if (mode[r] != 3) return;
     int vis = vis_of(rowpos0, r);
@@ -1350,6 +1379,7 @@ __global__ void __launch_bounds__(256) attn_kernel(const bf16* __restrict__ q, c
                                                   float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
     int t = blockIdx.x, kh = blockIdx.y, sp = blockIdx.z;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    pos0 = rpos_of(pos0);
     int p = pos0 + t;
     int cg = (p + 1) >> 2;
     int nsel4 = sel_cnt[t] * GRP;
@@ -1534,6 +1564,7 @@ __device__ __forceinline__ int sample_pos(int i, int vs, int seed) {
 __device__ __forceinline__ int chunk_vs(int rowpos0) { return max(SELW, vis_of(rowpos0, 0)); }
 // per row: mode 0 (dense), 1 with thr -1 (all visible groups are candidates), or 4 (needs a sampled threshold)
 __global__ void pidx_prep_kernel(int T, int rowpos0, int* mode, float* thr, int* cand_cnt) {
+    rowpos0 = rpos_of(rowpos0);
     int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= T) return;
     int vis = vis_of(rowpos0, r);
@@ -1544,6 +1575,7 @@ __global__ void pidx_prep_kernel(int T, int rowpos0, int* mode, float* thr, int*
 }
 // grid T, block 256: threshold = j-th largest of the row's PS sampled scores (all rows share the sample groups)
 __global__ void __launch_bounds__(256) pidx_thr_kernel(int rowpos0, const float* __restrict__ dense, int* mode, float* thr) {
+    rowpos0 = rpos_of(rowpos0);
     int r = blockIdx.x, tid = threadIdx.x;
     __shared__ unsigned int key[PS];
     if (mode[r] != 4) return;
@@ -1577,6 +1609,7 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
 __global__ void __launch_bounds__(256) pidx_mma_kernel(const float* __restrict__ qidx, int rowpos0, int T, IdxKeys K,
                                                        const int* __restrict__ mode, const float* __restrict__ thr,
                                                        int* cand_cnt, int* cand_idx, float* cand_sc, int samp, float* dense) {
+    rowpos0 = rpos_of(rowpos0);
     __shared__ __align__(16) uint32_t ks_w[PGT * PKS];
     __shared__ float kscale[PGT];
     __shared__ float ksc4[PGT][4];
@@ -1986,6 +2019,7 @@ __global__ void __launch_bounds__(256) attn_tq_kernel(const bf16* __restrict__ q
     constexpr KvLay L = kv_lay(KB, VB);
     int t = blockIdx.x, kh = blockIdx.y, sp = blockIdx.z;
     int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    pos0 = rpos_of(pos0);
     int p = pos0 + t;
     int cg = (p + 1) >> 2;
     int nsel4 = sel_cnt[t] * GRP;
@@ -2444,7 +2478,22 @@ __global__ void tq_encode_test_kernel(const float* __restrict__ x, int n, int di
     else if (KBv == 4 && VBv == 3) { constexpr int KB = 4, VB = 3; CALL; } \
     else if (KBv == 3 && VBv == 3) { constexpr int KB = 3, VB = 3; CALL; } \
     else return 100;
+__global__ void set_pos_kernel(int slot, int pos) { g_kvpos[slot] = pos; }
+
 extern "C" {
+// Round 6: position of slot for the next graph replays (stream ordered); `bound` >= every position the captured
+// launches must cover (host-side grid sizing).
+int moe_kv_set_pos(int slot, int pos, int bound, cudaStream_t st) {
+    if (slot < 0 || slot >= KV_SLOTS) return 1;
+    h_kvbound[slot] = bound;
+    set_pos_kernel<<<1, 1, 0, st>>>(slot, pos);
+    return (int)cudaGetLastError();
+}
+int moe_kv_set_bound(int slot, int bound) {
+    if (slot < 0 || slot >= KV_SLOTS) return 1;
+    h_kvbound[slot] = bound;
+    return 0;
+}
 
 int moe_kv_hot_bytes_fmt(int kb, int vb) { return kv_lay(kb, vb).hot; }
 
@@ -2536,9 +2585,16 @@ int moe_kv_post(const void* proj, int T, int pos0, const float* inv_freq, float 
 
 int moe_kv_compress(const void* ring, int ring_mask, int g0, int n, const float* inv_freq, float mscale, const void* iknw,
                     float eps, void* keys8, float* kscale, void* keys16, int fp8, const int* gpos, cudaStream_t st) {
+    // g0 < 0: graph form, n = number of tokens T; up to T/4 + 1 groups complete
+    if (g0 < 0) {
+        if (gpos) return 7;
+        compress_kernel<<<n / 4 + 1, 128, 0, st>>>((const bf16*)ring, ring_mask, g0, inv_freq, mscale, (const bf16*)iknw, eps,
+                                                   (uint8_t*)keys8, kscale, (bf16*)keys16, fp8, gpos, n);
+        return (int)cudaGetLastError();
+    }
     if (n <= 0) return 0;
     compress_kernel<<<n, 128, 0, st>>>((const bf16*)ring, ring_mask, g0, inv_freq, mscale, (const bf16*)iknw, eps,
-                                       (uint8_t*)keys8, kscale, (bf16*)keys16, fp8, gpos);
+                                       (uint8_t*)keys8, kscale, (bf16*)keys16, fp8, gpos, 0);
     return (int)cudaGetLastError();
 }
 
@@ -2596,7 +2652,7 @@ int moe_kv_select(const float* qidx, const float* qrot, int Tq, int rowpos0, con
     if (K.tq && !qrot) return 3;
     const float* qs = K.tq ? qrot : qidx;  // query of the scan
     RowState* rs = (RowState*)ws->rowstate;
-    int Gmax = vis_of(rowpos0, Tq - 1);
+    int Gmax = vis_of(hpos_of(rowpos0), Tq - 1);
     static int thr_old = -1;
     if (thr_old < 0) { const char* e = getenv("MOE_IDX_THRESH_OLD"); thr_old = (e && e[0] == '1') ? 1 : 0; }
     if (thr_old || Gmax <= CAP || ws->Gstride < PS + SELW) {
@@ -2772,7 +2828,13 @@ int moe_kv_sref_reset(int* cnt, cudaStream_t st) {
 }
 // bf16 compressed indexer keys -> FP8 + per-group scale, bit-identical to compress_kernel's FP8 branch
 // (its y is bf16-exact, so quantizing the stored bf16 key gives the same bytes). Shadow-FP8 study.
-__global__ void __launch_bounds__(128) idx16_to_fp8_kernel(const bf16* __restrict__ k16, int g0, uint8_t* keys8, float* kscale) {
+__global__ void __launch_bounds__(128) idx16_to_fp8_kernel(const bf16* __restrict__ k16, int g0, uint8_t* keys8, float* kscale, int gT) {
+    if (g0 < 0) {
+        int p = rpos_of(g0);
+        int go = p >> 2;
+        if ((int)blockIdx.x >= ((p + gT) >> 2) - go) return;
+        g0 = go;
+    }
     int g = g0 + blockIdx.x;
     int d = threadIdx.x;
     __shared__ float red[4];
@@ -2786,8 +2848,12 @@ __global__ void __launch_bounds__(128) idx16_to_fp8_kernel(const bf16* __restric
     if (d == 0) kscale[g] = sc;
 }
 int moe_kv_idx16_to_fp8(const void* k16, int g0, int n, void* keys8, float* kscale, cudaStream_t st) {
+    if (g0 < 0) {
+        idx16_to_fp8_kernel<<<n / 4 + 1, 128, 0, st>>>((const bf16*)k16, g0, (uint8_t*)keys8, kscale, n);
+        return (int)cudaGetLastError();
+    }
     if (n <= 0) return 0;
-    idx16_to_fp8_kernel<<<n, 128, 0, st>>>((const bf16*)k16, g0, (uint8_t*)keys8, kscale);
+    idx16_to_fp8_kernel<<<n, 128, 0, st>>>((const bf16*)k16, g0, (uint8_t*)keys8, kscale, 0);
     return (int)cudaGetLastError();
 }
 }
