@@ -1,0 +1,16 @@
+Lisbon: 4714
+Osaka: 7068
+Nairobi: 7150
+Quito: 3069
+Tallinn: 4164
+Hanoi: 1717
+Perth: 2395
+Zagreb: 3242
+Cusco: 5054
+Bergen: 9296
+Tunis: 4430
+Kobe: 7565
+Leeds: 1496
+Medan: 8522
+Split: 8985
+Aarhus: 8424

@@ -285,6 +285,11 @@ impl ConfGate {
     }
 }
 
+fn trace_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var_os("MOE_SPEC_TRACE").is_some())
+}
+
 /// Picks k from per-depth conditional acceptance rates (EMA) to maximise
 /// expected tokens per step / relative step cost.
 #[derive(Debug, Clone)]
@@ -298,38 +303,50 @@ pub struct AdaptiveK {
     seen: [bool; 4],
     long_run: [(u64, u64); 3],
     steps: u64,
+    /// consecutive plain (k = 0) steps
+    zero_run: u32,
+    /// round 7: per step length, EMA of the raw step time and its sample count (winsorization reference)
+    raw: [(f64, u32); 4],
 }
 
 impl Default for AdaptiveK {
     fn default() -> Self {
-        Self { alpha: [0.7, 0.6, 0.5], ema: 0.1, t_draft: 0.0, fit: [0.0; 5], seen: [false; 4], long_run: [(0, 0); 3], steps: 0 }
+        Self { alpha: [0.7, 0.6, 0.5], ema: 0.1, t_draft: 0.0, fit: [0.0; 5], seen: [false; 4], long_run: [(0, 0); 3], steps: 0, zero_run: 0, raw: [(0.0, 0); 4] }
     }
 }
 
 impl AdaptiveK {
     /// Measured mode is used once this many verifies are in the model.
     const MEASURED_MIN: f64 = 6.0;
+    /// plain steps in a row before k = 1 is tried again
+    const ZERO_RUN_PROBE: u32 = 8;
 
     /// One draft call took `dt` seconds.
     pub fn note_draft(&mut self, dt: f64) {
+        if trace_on() && self.steps < 40 {
+            eprintln!("[spec] step {} draft {:.2} ms (t_draft {:.2} ms)", self.steps, dt * 1e3, self.t_draft * 1e3);
+        }
         self.t_draft = if self.t_draft > 0.0 { 0.9 * self.t_draft + 0.1 * dt } else { dt };
     }
 
     /// A step that forwarded `t` tokens (1 = plain step) took `dt` seconds. The first step of each length (CUDA
     /// graph capture, cold) is skipped; later ones are winsorized against the model.
     pub fn note_verify(&mut self, t: usize, dt: f64) {
+        if trace_on() && self.steps < 40 {
+            let (a, b) = self.verify_model();
+            eprintln!("[spec] step {} verify T={t} {:.2} ms (model a {:.2} b {:.2} ms, n {:.1})", self.steps, dt * 1e3, a * 1e3, b * 1e3, self.fit[0]);
+        }
         let i = t.clamp(1, 4) - 1;
         if !self.seen[i] {
             self.seen[i] = true;
             return;
         }
         let x = i as f64;
-        let dt = if self.fit[0] > 4.0 {
-            let (a, b) = self.verify_model();
-            dt.clamp(0.7 * (a + b * x), 1.3 * (a + b * x))
-        } else {
-            dt
-        };
+        // winsorize against this length's own recent raw times, not the model: a model fitted on cold T = 3-4
+        // steps only can extrapolate T = 1 to ~0 ms, and clamping real samples to it locked the fit there
+        let (e, n) = self.raw[i];
+        self.raw[i] = (if n == 0 { dt } else { 0.8 * e + 0.2 * dt }, n + 1);
+        let dt = if n >= 3 { dt.clamp(0.7 * e, 1.3 * e) } else { dt };
         for v in self.fit.iter_mut() {
             *v *= 0.97;
         }
@@ -357,7 +374,10 @@ impl AdaptiveK {
         let den = w * xx - x * x;
         let b = if den > 1e-6 * w * w { (w * xy - x * y) / den } else { f64::NAN };
         let (a, b) = if b.is_finite() { ((y - b * x) / w, b) } else { let a = (y / w) / (1.0 + 0.25 * x / w); (a, 0.25 * a) };
-        let a = a.max(1e-4);
+        // a plain step costs at least half the cheapest measured step length (the fit can extrapolate T = 1 to ~0
+        // from a few longer steps)
+        let floor = self.raw.iter().filter(|r| r.1 > 0).map(|r| 0.5 * r.0).fold(f64::INFINITY, f64::min);
+        let a = a.max(if floor.is_finite() { floor.max(1e-4) } else { 1e-4 });
         (a, b.clamp(0.05 * a, 0.4 * a))
     }
 
@@ -366,6 +386,12 @@ impl AdaptiveK {
     fn choose_measured(&self, max_k: usize) -> Option<usize> {
         if self.fit[0] < Self::MEASURED_MIN || self.t_draft <= 0.0 {
             return None;
+        }
+        // round 7: re-measure k = 1 after a run of plain steps. After a long prefill the first verifies run on a
+        // cold expert cache (T = 3-4 at 30-50 ms vs ~20 ms warm), the fit gets a steep slope, k = 0 wins, and plain
+        // steps (T = 1) cannot correct the slope: 256K requests stayed at k = 0 for most of 512 tokens.
+        if self.zero_run >= Self::ZERO_RUN_PROBE {
+            return Some(1);
         }
         // explore a deeper depth now and then so a k that starts paying is found again
         if max_k > 1 && self.steps % 64 == 63 {
@@ -411,6 +437,7 @@ impl AdaptiveK {
     /// `drafted` drafts were verified, the first `accepted` of them accepted.
     pub fn update(&mut self, drafted: usize, accepted: usize) {
         self.steps += 1;
+        self.zero_run = if drafted == 0 { self.zero_run + 1 } else { 0 };
         let measured = self.fit[0] >= Self::MEASURED_MIN;
         // measured mode: slow EMA (misses are barely autocorrelated) and depths not drafted relax toward their
         // long-run acceptance, so a short run of misses does not park the controller at a small k
