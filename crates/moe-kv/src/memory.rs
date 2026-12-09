@@ -100,6 +100,10 @@ pub fn per_seq_layer_bytes_opts(o: &KvOptions) -> (usize, usize) {
     if !(o.idx_tq4 || o.idx_q4 || o.idx_fp8) && (o.idx_rerank || o.idx_shadow > 0) {
         idx += groups * (if o.idx_copy_tq4 { 64 } else { 128 } + 4);
     }
+    // round 8 idx_host: decoding sequences keep their bf16 keys in pinned RAM (VRAM only during a prefill chunk)
+    if !(o.idx_tq4 || o.idx_q4 || o.idx_fp8) && o.idx_rerank && o.idx_host {
+        idx -= groups * 256;
+    }
     let other = max_context.div_ceil(BT) * 8 + RING * 256 + (SELW + 1) * 4;
     (idx, other)
 }

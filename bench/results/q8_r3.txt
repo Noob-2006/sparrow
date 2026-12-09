@@ -1,0 +1,28 @@
+﻿=== fp8c save prefix 下午 08:50:11
+[moe] prefix prefill 250801 tok in 119.0s (2108.3 tok/s) | cache hit 25.5% (78537 hits / 229000 misses), CPU-miss share 0.0% of experts (0.0% of items), fetched 0, PCIe 0.07 GB/s (0.0 MB/token; prefetch issued 2688 useful 2680), time/token: moe 0.01 ms (cpu wait 0.00, predict 0.00), attn 0.18 ms; prefill MoE experts: 78537 resident / 224614 pre-staged (3244 wasted) / 4386 on demand, 731.33 GB H2D
+[moe] prefix persisted to C:\dev\moe-engine\fast\qn_fp8c.* in 1.7s
+=== fp8c free 下午 08:52:31
+[moe] VRAM auto: target 16.30 GB, in use 4.41 GB, reserved for the model 2.75 GB -> expert cache 9.14 GB   [private 40.59 GB]
+[moe] VRAM used 15.92 / 17.18 GB (device-wide) | process RAM: working set 42.91 GB, private 53.48 GB (pinned experts 33.03 GB) | system RAM available 16.24 / 67.94 GB
+[moe] decode 145 tok in 4.26s (34.08 tok/s) | cache hit 0.0% (0 hits / 46400 misses), CPU-miss share 100.0% of experts (100.0% of items), fetched 0, PCIe 0.00 GB/s (0.0 MB/token; prefetch issued 0 useful 0), time/token: moe 0.00 ms (cpu wait 16.26, predict 0.00), attn 0.23 ms; device dispatch: 5800 layer calls, 100.0% with CPU misses; service ms/token: poll 9.89, cpu 16.26, bookkeeping 0.03
+[moe] VRAM used 16.12 / 17.18 GB (device-wide) | process RAM: working set 42.96 GB, private 53.91 GB (pinned experts 33.03 GB) | system RAM available 16.16 / 67.94 GB
+needles 16/16 | Lisbon: 4714 Osaka: 7068 Nairobi: 7150 Tallinn: 4164 Perth: 2395 Hanoi: 1717 Quito: 3069 Tunis: 4430 Kobe: 7565 Medan: 8522 Split: 8985 Zagreb: 3242 Cusco: 5054 Bergen: 9296 Leeds: 1496 Aarhus: 8424
+rows 201: argmax agreement 193/201, max |dlogit| 9.8517, rel L2 mean 0.1333 worst 0.6813, KL mean 0.02355 worst 0.65368 nats; generated tokens identical for the first 38 of 200/200
+=== fp8@scan free 下午 08:53:22
+[moe] VRAM auto: target 16.30 GB, in use 4.41 GB, reserved for the model 2.75 GB -> expert cache 9.14 GB   [private 40.59 GB]
+[moe] VRAM used 15.92 / 17.18 GB (device-wide) | process RAM: working set 42.91 GB, private 53.44 GB (pinned experts 33.03 GB) | system RAM available 16.20 / 67.94 GB
+[moe] decode 145 tok in 4.41s (32.87 tok/s) | cache hit 0.0% (0 hits / 46400 misses), CPU-miss share 100.0% of experts (100.0% of items), fetched 0, PCIe 0.00 GB/s (0.0 MB/token; prefetch issued 0 useful 0), time/token: moe 0.00 ms (cpu wait 16.54, predict 0.00), attn 1.71 ms; device dispatch: 5800 layer calls, 100.0% with CPU misses; service ms/token: poll 10.60, cpu 16.54, bookkeeping 0.03
+[moe] VRAM used 16.10 / 17.18 GB (device-wide) | process RAM: working set 42.95 GB, private 53.86 GB (pinned experts 33.03 GB) | system RAM available 16.14 / 67.94 GB
+needles 16/16 | Lisbon: 4714 Osaka: 7068 Nairobi: 7150 Tallinn: 4164 Quito: 3069 Hanoi: 1717 Perth: 2395 Tunis: 4430 Medan: 8522 Kobe: 7565 Leeds: 1496 Split: 8985 Aarhus: 8424 Zagreb: 3242 Cusco: 5054 Bergen: 9296
+rows 201: argmax agreement 197/201, max |dlogit| 11.8697, rel L2 mean 0.0925 worst 0.7305, KL mean 0.01908 worst 1.34373 nats; generated tokens identical for the first 74 of 200/200
+=== k4v6 save prefix 下午 08:54:12
+[moe] prefix prefill 250801 tok in 126.7s (1979.5 tok/s) | cache hit 28.1% (86531 hits / 220950 misses), CPU-miss share 0.0% of experts (0.0% of items), fetched 0, PCIe 0.07 GB/s (0.0 MB/token; prefetch issued 3020 useful 3012), time/token: moe 0.00 ms (cpu wait 0.00, predict 0.00), attn 0.21 ms; prefill MoE experts: 86531 resident / 216518 pre-staged (3303 wasted) / 4432 on demand, 706.18 GB H2D
+[moe] prefix persisted to C:\dev\moe-engine\fast\qn_k4v6.* in 1.3s
+=== k4v6 free 下午 08:56:39
+[moe] VRAM auto: target 16.30 GB, in use 3.36 GB, reserved for the model 2.75 GB -> expert cache 10.18 GB   [private 38.53 GB]
+[moe] VRAM used 15.91 / 17.18 GB (device-wide) | process RAM: working set 41.90 GB, private 52.42 GB (pinned experts 33.03 GB) | system RAM available 17.27 / 67.94 GB
+[moe] decode 145 tok in 4.49s (32.33 tok/s) | cache hit 0.0% (0 hits / 46400 misses), CPU-miss share 100.0% of experts (100.0% of items), fetched 0, PCIe 0.00 GB/s (0.0 MB/token; prefetch issued 0 useful 0), time/token: moe 0.00 ms (cpu wait 16.93, predict 0.00), attn 1.80 ms; device dispatch: 5800 layer calls, 100.0% with CPU misses; service ms/token: poll 10.79, cpu 16.93, bookkeeping 0.03
+[moe] VRAM used 16.10 / 17.18 GB (device-wide) | process RAM: working set 41.95 GB, private 52.84 GB (pinned experts 33.03 GB) | system RAM available 17.18 / 67.94 GB
+needles 16/16 | Lisbon: 4714 Osaka: 7068 Nairobi: 7150 Quito: 3069 Tallinn: 4164 Hanoi: 1717 Perth: 2395 Tunis: 4430 Kobe: 7565 Medan: 8522 Split: 8985 Aarhus: 8424 Zagreb: 3242 Cusco: 5054 Bergen: 9296 Leeds: 1496
+rows 201: argmax agreement 191/201, max |dlogit| 10.1795, rel L2 mean 0.1474 worst 0.6234, KL mean 0.03421 worst 1.16732 nats; generated tokens identical for the first 28 of 200/200
+=== done 下午 08:57:29

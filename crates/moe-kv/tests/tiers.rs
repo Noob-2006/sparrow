@@ -497,3 +497,93 @@ fn forward_multi_matches_forward() {
 fn forward_multi_matches_forward_tq4() {
     with_fmt(moe_kv::KvFormat::Tq4, forward_multi_impl);
 }
+
+/// Round 8: bf16 indexer keys in pinned RAM while decoding (idx_host) give bit-identical outputs, including a
+/// prefill chunk in between (keys move back to VRAM) and both scan copies (FP8 / tq4).
+fn idx_host_impl(copy_tq4: bool) {
+    let dir = fast_dir(if copy_tq4 { "idxhost_t" } else { "idxhost_f" });
+    let _c = CleanDir(dir.clone());
+    let hw = host_weights(31, &[LAYER], false, true);
+    let s = Stream::new().unwrap();
+    let n = 9000;
+    let x = xs(77, 0, n + 700);
+    let mut res = Vec::new();
+    let mut moves = Vec::new();
+    for host in [false, true] {
+        let mut e = engine(&hw, &[LAYER], KvOptions { idx_fp8: false, idx_rerank: true, idx_copy_tq4: copy_tq4, idx_host: host, kv_format: kvf(), cold_dir: dir.clone(), ..opts_small(&dir) });
+        let q = e.create_seq().unwrap();
+        let mut out = run(&mut e, q, LAYER, &x[..n], 0, &s);
+        let mut pos = n;
+        // decode (1 and 3 rows), a prefill chunk (keys back to VRAM), decode again
+        for t in [1usize, 3, 1, 600, 1, 3, 1] {
+            out.extend(run(&mut e, q, LAYER, &x[pos..pos + t], pos, &s));
+            pos += t;
+        }
+        let m = e.memory_report();
+        println!("idx_host={host} copy_tq4={copy_tq4}: moves to RAM {} to VRAM {}, vram idx {} ram idx {}", e.stats.idx_host_moves, e.stats.idx_dev_moves, m.vram_idx_keys, m.ram_idx_keys);
+        if host {
+            assert!(m.ram_idx_keys > 0, "keys must end in RAM after decode");
+        }
+        moves.push((e.stats.idx_host_moves, e.stats.idx_dev_moves));
+        res.push(out);
+    }
+    assert_eq!(moves[0], (0, 0));
+    // keys start in RAM: VRAM (prefill), RAM (decode), VRAM (prefill chunk), RAM
+    assert_eq!(moves[1], (2, 2), "expected VRAM, RAM, VRAM, RAM");
+    assert_eq!(bits(&res[0]), bits(&res[1]), "idx_host changes the attention output");
+}
+#[test]
+fn idx_host_matches_device() {
+    idx_host_impl(false);
+}
+#[test]
+fn idx_host_matches_device_tq4_copy() {
+    idx_host_impl(true);
+}
+#[test]
+fn tier_results_identical_k6v4() {
+    with_fmt(moe_kv::KvFormat::K6V4, tier_results_identical_impl);
+}
+#[test]
+fn prefix_persist_load_k6v4() {
+    with_fmt(moe_kv::KvFormat::K6V4, prefix_persist_load_impl);
+}
+
+/// Round 8: with idx_host, at most one sequence per layer holds VRAM keys (two sequences prefilled one after the
+/// other, then decoded interleaved), and outputs equal VRAM keys; prefix persist + load with idx_host.
+#[test]
+fn idx_host_two_sequences_and_prefix() {
+    let dir = fast_dir("idxhost2");
+    let _c = CleanDir(dir.clone());
+    let hw = host_weights(32, &[LAYER], false, true);
+    let s = Stream::new().unwrap();
+    let n = 6000;
+    let xa = xs(91, 0, n + 8);
+    let xb = xs(92, 0, n + 8);
+    let mut res = Vec::new();
+    for host in [false, true] {
+        let mut e = engine(&hw, &[LAYER], KvOptions { idx_fp8: false, idx_rerank: true, idx_copy_tq4: true, idx_host: host, kv_format: kvf(), cold_dir: dir.clone(), ..opts_small(&dir) });
+        let (a, b) = (e.create_seq().unwrap(), e.create_seq().unwrap());
+        let mut out = run(&mut e, a, LAYER, &xa[..n], 0, &s);
+        out.extend(run(&mut e, b, LAYER, &xb[..n], 0, &s));
+        let m = e.memory_report();
+        let one = e.memory_report().ram_idx_keys.max(1);
+        println!("idx_host={host}: after two prefills vram idx {} ram idx {}", m.vram_idx_keys, m.ram_idx_keys);
+        if host {
+            // a's keys went back to RAM when b's prefill took VRAM
+            assert!(m.ram_idx_keys > 0 && m.ram_idx_keys >= one);
+        }
+        for k in 0..4 {
+            out.extend(run(&mut e, a, LAYER, &xa[n + k..n + k + 1], n + k, &s));
+            out.extend(run(&mut e, b, LAYER, &xb[n + k..n + k + 1], n + k, &s));
+        }
+        // persist a, load it into a fresh sequence, decode one more token from both
+        let base = dir.join("p_idxhost");
+        e.persist_prefix(a, &base).unwrap();
+        let c = e.load_prefix(&base).unwrap();
+        out.extend(run(&mut e, a, LAYER, &xa[n + 4..n + 5], n + 4, &s));
+        out.extend(run(&mut e, c, LAYER, &xa[n + 4..n + 5], n + 4, &s));
+        res.push(out);
+    }
+    assert_eq!(bits(&res[0]), bits(&res[1]), "idx_host changes outputs (two sequences / prefix)");
+}

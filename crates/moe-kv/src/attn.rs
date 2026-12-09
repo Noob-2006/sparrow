@@ -124,6 +124,11 @@ pub struct KvOptions {
     /// rows are scored in bf16). Costs the FP8 copy (+50% indexer-key VRAM). With idx_shadow the overlap is
     /// measured against the pure bf16 selection.
     pub idx_rerank: bool,
+    /// Round 8 (bf16 keys + idx_rerank only): a sequence's bf16 indexer keys move to mapped pinned RAM while it
+    /// decodes; the rerank reads its ~1-2K candidates zero-copy over PCIe. The VRAM scan copy (FP8/tq4) still does
+    /// the full scan, so the selection is the same as with VRAM keys. Prefill chunks (> 8 rows, dense tensor-core
+    /// scan) move the keys back to VRAM first.
+    pub idx_host: bool,
 }
 
 pub use crate::tq::KvFormat;
@@ -150,6 +155,7 @@ impl Default for KvOptions {
             idx_rerank: false,
             idx_tq4: false,
             idx_copy_tq4: false,
+            idx_host: false,
         }
     }
 }
@@ -157,6 +163,9 @@ impl Default for KvOptions {
 #[derive(Debug, Clone, Default)]
 pub struct KvStats {
     pub forwards: u64,
+    /// idx_host: bf16 key moves to pinned RAM (decode) / back to VRAM (prefill chunk)
+    pub idx_host_moves: u64,
+    pub idx_dev_moves: u64,
     pub tokens: u64,
     pub promoted_blocks: u64,
     pub promoted_bytes: u64,
@@ -205,6 +214,44 @@ impl BlockMeta {
     }
 }
 
+/// bf16 indexer keys: VRAM, or mapped pinned RAM (`idx_host`, decoding sequences)
+enum KeyBuf {
+    Dev(DeviceBuffer),
+    Host(PinnedBuffer, u64),
+}
+impl KeyBuf {
+    fn new(bytes: usize, host: bool) -> Result<Self> {
+        Ok(if host {
+            let b = PinnedBuffer::new(bytes).map_err(|e| anyhow!("pinned indexer keys ({} MB): {e}", bytes >> 20))?;
+            let d = crate::ffi::host_dev_ptr(b.as_ptr())?;
+            KeyBuf::Host(b, d)
+        } else {
+            KeyBuf::Dev(DeviceBuffer::new(bytes)?)
+        })
+    }
+    fn ptr(&self) -> DevPtr {
+        match self {
+            KeyBuf::Dev(b) => b.ptr(),
+            KeyBuf::Host(_, d) => DevPtr(*d),
+        }
+    }
+    fn vram(&self) -> usize {
+        match self {
+            KeyBuf::Dev(b) => b.len(),
+            KeyBuf::Host(..) => 0,
+        }
+    }
+    fn ram(&self) -> usize {
+        match self {
+            KeyBuf::Dev(_) => 0,
+            KeyBuf::Host(b, _) => b.len(),
+        }
+    }
+    fn is_host(&self) -> bool {
+        matches!(self, KeyBuf::Host(..))
+    }
+}
+
 struct SeqLayer {
     len: usize,
     blocks: Vec<BlockMeta>,
@@ -216,7 +263,7 @@ struct SeqLayer {
     dirty_idx: Vec<u32>,
     idx8: Option<DeviceBuffer>,
     idxs: Option<DeviceBuffer>,
-    idx16: Option<DeviceBuffer>,
+    idx16: Option<KeyBuf>,
     gcap: usize,
     ring: DeviceBuffer,
     /// previous step's selection: 512 i32 + count
@@ -437,6 +484,8 @@ pub struct MemReport {
     pub vram_tables_rings: usize,
     pub vram_workspace: usize,
     pub ram_warm: usize,
+    /// bf16 indexer keys in pinned RAM (idx_host)
+    pub ram_idx_keys: usize,
     pub nvme_spill: u64,
 }
 impl MemReport {
@@ -653,7 +702,8 @@ impl SparseAttention {
         };
         for s in self.seqs.values() {
             for l in &s.layers {
-                r.vram_idx_keys += l.idx8.as_ref().map_or(0, |b| b.len()) + l.idxs.as_ref().map_or(0, |b| b.len()) + l.idx16.as_ref().map_or(0, |b| b.len());
+                r.vram_idx_keys += l.idx8.as_ref().map_or(0, |b| b.len()) + l.idxs.as_ref().map_or(0, |b| b.len()) + l.idx16.as_ref().map_or(0, |b| b.vram());
+                r.ram_idx_keys += l.idx16.as_ref().map_or(0, |b| b.ram());
                 // scan copy of idx_rerank / idx_shadow (FP8 or tq4)
                 r.vram_idx_keys += l.sh8.as_ref().map_or(0, |b| b.len()) + l.shs.as_ref().map_or(0, |b| b.len());
                 r.vram_tables_rings += l.table.len() + l.ring.len() + l.sref.len();
@@ -673,7 +723,8 @@ impl SparseAttention {
         let (idx8, idxs, idx16) = if self.idx8_mode() {
             (Some(DeviceBuffer::new(gcap * self.idx_row8())?), Some(DeviceBuffer::new(gcap * 4)?), None)
         } else {
-            (None, None, Some(DeviceBuffer::new(gcap * 256)?))
+            // idx_host: keys start in pinned RAM (prefix loads and decode-only sequences never hold VRAM keys)
+            (None, None, Some(KeyBuf::new(gcap * 256, self.idx_host_on())?))
         };
         let ring = DeviceBuffer::new(RING * 128 * 2)?;
         ring.zero(&s)?;
@@ -1008,7 +1059,7 @@ impl SparseAttention {
                 sl.idx8 = Some(k);
                 sl.idxs = Some(sc);
             } else {
-                let k = DeviceBuffer::new(cap * 256)?;
+                let k = KeyBuf::new(cap * 256, sl.idx16.as_ref().unwrap().is_host())?;
                 memcpy_d2d(k.ptr(), sl.idx16.as_ref().unwrap().ptr(), old * 256, s)?;
                 sync_at(s, 794)?;
                 sl.idx16 = Some(k);
@@ -1019,6 +1070,42 @@ impl SparseAttention {
     }
 
     /// compressed indexer keys live in `idx8` (+ `idxs` scales): FP8, q4 or tq4
+    /// idx_host applies: bf16 keys with the rerank scan copy
+    fn idx_host_on(&self) -> bool {
+        self.opts.idx_host && !self.idx8_mode() && self.opts.idx_rerank
+    }
+
+    /// Move (seq, layer)'s bf16 indexer keys to pinned RAM (`host`) or back to VRAM. Synchronous (once per
+    /// sequence and phase change).
+    fn place_keys(&mut self, seq: SeqId, li: usize, host: bool, s: &Stream) -> Result<()> {
+        if self.seqs[&seq].layers[li].idx16.as_ref().is_none_or(|k| k.is_host() == host) {
+            return Ok(());
+        }
+        // at most one sequence per layer holds VRAM keys: a prefill chunk first sends the others back to RAM
+        if !host {
+            let others: Vec<SeqId> = self.seqs.iter().filter(|(q, sq)| **q != seq && sq.layers[li].idx16.as_ref().is_some_and(|k| !k.is_host())).map(|(q, _)| *q).collect();
+            for q in others {
+                self.place_keys(q, li, true, s)?;
+            }
+        }
+        let sl = &mut self.seqs.get_mut(&seq).unwrap().layers[li];
+        let Some(cur) = &sl.idx16 else { return Ok(()) };
+        if cur.is_host() == host {
+            return Ok(());
+        }
+        let used = (sl.len / 4 + 1).min(sl.gcap);
+        let k = KeyBuf::new(sl.gcap * 256, host)?;
+        memcpy_d2d(k.ptr(), cur.ptr(), used * 256, s)?;
+        sync_at(s, 9001)?;
+        sl.idx16 = Some(k);
+        if host {
+            self.stats.idx_host_moves += 1;
+        } else {
+            self.stats.idx_dev_moves += 1;
+        }
+        Ok(())
+    }
+
     fn idx8_mode(&self) -> bool {
         self.opts.idx_fp8 || self.opts.idx_q4 || self.opts.idx_tq4
     }
@@ -1356,6 +1443,9 @@ impl SparseAttention {
     /// host part of chunk_pre: pending promotions, warm-start reset, statistics read, tail blocks, table upload
     fn pre_host(&mut self, seq: SeqId, li: usize, t: usize, pos0: usize, s: &Stream) -> Result<ChunkState> {
         self.apply_pending(seq, li, s, false)?;
+        if self.idx_host_on() {
+            self.place_keys(seq, li, t <= MAX_TQ, s)?;
+        }
         {
             let sl = &mut self.seqs.get_mut(&seq).unwrap().layers[li];
             if sl.sref_reset {

@@ -102,8 +102,11 @@ __device__ __constant__ float c_cb5[32] = {-3.1875f, -2.59375f, -2.21875f, -1.92
                                            -0.9609375f, -0.8125f, -0.67578125f, -0.546875f, -0.41796875f, -0.296875f, -0.17675781f, -0.058837891f,
                                            0.058837891f, 0.17675781f, 0.296875f, 0.41796875f, 0.546875f, 0.67578125f, 0.8125f, 0.9609375f,
                                            1.1171875f, 1.2890625f, 1.4765625f, 1.6875f, 1.9296875f, 2.21875f, 2.59375f, 3.1875f};
-__device__ __forceinline__ const float* tq_cb(int B) { return B == 3 ? c_cb3 : B == 4 ? c_cb4 : c_cb5; }
-__host__ __device__ constexpr int tq_vb(int B) { return B == 8 ? 256 : B == 3 ? 96 : B == 4 ? 128 : 160; }
+// round 8: 6-bit codebook (K of k6v4). Packing: the 4-bit base plane (128 B) + a 2-bit plane of code bits 4-5
+// (64 B, dim i -> byte 128 + i/4, bits 2*(i%4)).
+__device__ __constant__ float c_cb6[64] = {-3.75f, -3.234375f, -2.921875f, -2.671875f, -2.46875f, -2.296875f, -2.140625f, -2.015625f, -1.8828125f, -1.765625f, -1.65625f, -1.5546875f, -1.4609375f, -1.3671875f, -1.2734375f, -1.1875f, -1.109375f, -1.0234375f, -0.94921875f, -0.87109375f, -0.796875f, -0.72265625f, -0.6484375f, -0.578125f, -0.5078125f, -0.439453125f, -0.37109375f, -0.302734375f, -0.234375f, -0.1669921875f, -0.10009765625f, -0.033447265625f, 0.033447265625f, 0.10009765625f, 0.1669921875f, 0.234375f, 0.302734375f, 0.37109375f, 0.439453125f, 0.5078125f, 0.578125f, 0.6484375f, 0.72265625f, 0.796875f, 0.87109375f, 0.94921875f, 1.0234375f, 1.109375f, 1.1875f, 1.2734375f, 1.3671875f, 1.4609375f, 1.5546875f, 1.65625f, 1.765625f, 1.8828125f, 2.015625f, 2.140625f, 2.296875f, 2.46875f, 2.671875f, 2.921875f, 3.234375f, 3.75f};
+__device__ __forceinline__ const float* tq_cb(int B) { return B == 3 ? c_cb3 : B == 4 ? c_cb4 : B == 6 ? c_cb6 : c_cb5; }
+__host__ __device__ constexpr int tq_vb(int B) { return B == 8 ? 256 : B == 3 ? 96 : B == 4 ? 128 : B == 6 ? 192 : 160; }
 __host__ __device__ __forceinline__ uint32_t tq_hash(uint32_t x) {
     x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
     return x;
@@ -186,6 +189,11 @@ __device__ __forceinline__ void tq_store256(const int* c, int lane, int B, uint8
         for (int k = 0; k < 8; k++) w |= (uint32_t)(c[k] & 15) << (4 * k);
         reinterpret_cast<uint32_t*>(vec)[lane] = w;
     }
+    if (B == 6) {
+        uint32_t w = 0;
+        for (int k = 0; k < 8; k++) w |= (uint32_t)((c[k] >> 4) & 3) << (2 * k);
+        reinterpret_cast<uint16_t*>(vec + 128)[lane] = (uint16_t)w;
+    }
     if (B == 3 || B == 5) {
         int bb = B == 3 ? 2 : 4;
         uint32_t w = 0;
@@ -213,13 +221,16 @@ __device__ __forceinline__ void tq_dec32(const uint8_t* vec, int c, const float*
         uint4 w = *reinterpret_cast<const uint4*>(vec + 16 * c);
         uint32_t ws[4] = {w.x, w.y, w.z, w.w};
         uint32_t hi = 0;
+        uint2 h6 = make_uint2(0u, 0u);
         if (B == 5) hi = *reinterpret_cast<const uint32_t*>(vec + 128 + 4 * c);
+        if (B == 6) h6 = *reinterpret_cast<const uint2*>(vec + 128 + 8 * c);
 #pragma unroll
         for (int q = 0; q < 4; q++) {
 #pragma unroll
             for (int k = 0; k < 8; k++) {
                 uint32_t id = (ws[q] >> (4 * k)) & 15u;
                 if (B == 5) id |= ((hi >> (8 * q + k)) & 1u) << 4;
+                if (B == 6) id |= (((q < 2 ? h6.x : h6.y) >> (16 * (q & 1) + 2 * k)) & 3u) << 4;
                 o[8 * q + k] = lut[id];
             }
         }
@@ -227,6 +238,7 @@ __device__ __forceinline__ void tq_dec32(const uint8_t* vec, int c, const float*
 }
 __device__ __forceinline__ void tq_lut_init(float* lut, int B, int tid) {
     if (tid < 32) lut[tid] = (B != 8 && tid < (1 << B)) ? tq_cb(B)[tid] : 0.f;
+    if (B == 6 && tid >= 32 && tid < 64) lut[tid] = c_cb6[tid];  // 6-bit LUTs have 64 entries
 }
 
 // cos/sin exactly as HF: freqs = float(pos) * inv_freq (fp32), cos/sin in (near) exact arithmetic,
@@ -2037,7 +2049,7 @@ __global__ void __launch_bounds__(256) attn_tq_kernel(const bf16* __restrict__ q
     __shared__ float ps[GQA][AT];
     __shared__ float alpha_s[GQA];
     __shared__ int toks[AT];
-    __shared__ float lutk[32], lutv[32];
+    __shared__ float lutk[64], lutv[64];
     tq_lut_init(lutk, KB, tid);
     tq_lut_init(lutv, VB, tid);
 
@@ -2197,7 +2209,7 @@ __global__ void __launch_bounds__(128) attn_mma_tq_kernel(const bf16* __restrict
     __shared__ __align__(16) bf16 Ph[GQA][MT + 8];
     __shared__ __align__(16) bf16 Pl[GQA][MT + 8];
     __shared__ float wmax[4][GQA], wsum[4][GQA], m_run[GQA], l_run[GQA], alpha_s[GQA];
-    __shared__ float lutk[32], lutv[32];
+    __shared__ float lutk[64], lutv[64];
     tq_lut_init(lutk, KB, tid);
     tq_lut_init(lutv, VB, tid);
     uint32_t qb[16][2];
@@ -2473,6 +2485,9 @@ __global__ void tq_encode_test_kernel(const float* __restrict__ x, int n, int di
     if (KBv == 8 && VBv == 8) { constexpr int KB = 8, VB = 8; CALL; }      \
     else if (KBv == 8 && VBv == 4) { constexpr int KB = 8, VB = 4; CALL; } \
     else if (KBv == 8 && VBv == 3) { constexpr int KB = 8, VB = 3; CALL; } \
+    else if (KBv == 6 && VBv == 4) { constexpr int KB = 6, VB = 4; CALL; } \
+    else if (KBv == 5 && VBv == 5) { constexpr int KB = 5, VB = 5; CALL; } \
+    else if (KBv == 4 && VBv == 6) { constexpr int KB = 4, VB = 6; CALL; } \
     else if (KBv == 5 && VBv == 4) { constexpr int KB = 5, VB = 4; CALL; } \
     else if (KBv == 4 && VBv == 4) { constexpr int KB = 4, VB = 4; CALL; } \
     else if (KBv == 4 && VBv == 3) { constexpr int KB = 4, VB = 3; CALL; } \

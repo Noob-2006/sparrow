@@ -1,0 +1,65 @@
+﻿=== run: PFX=fast\bench_p256k_tq5 --long-concurrency --max-context 262400 --engram-cache-mb 256 --vram-cache-gb 8.5 --kv-seqs 8 --concurrency 8 --max-new 64 --kv-dtype tq5 --kv-idx-tq4 scan --kv-idx-host on --kv-ram-gb 12.6 (prefix fast\bench_p256k_tq5) 下午 09:12:44
+[moe] embed_tokens copied to RAM (1.02 GB)   [private 1.51 GB]
+[moe] KV: max_context 262400, format tq5, hot 12288 blocks, warm 300114 blocks (12.6 GB RAM), idx_fp8 false, idx_rerank true, idx_tq4 2, idx_host true   [private 1.51 GB]
+[moe] expert pack 33.03 GB read in 3.1s (10.62 GB/s), cudaHostRegister 0.1s   [private 49.65 GB]
+[moe] GPU expert cache: 2814 slots (8.85 GB)   [private 58.56 GB]
+[moe] CPU backend (FP8-direct): MoeCpuPoolInfo { n_threads: 8, n_p_threads: 8, n_e_threads: 0, use_vnni: 1, pinned: 0 }   [private 58.56 GB]
+[moe] prefill MoE: grouped FP8 GEMM for calls >= 64 tokens, staging up to 755 MB (sized at first use)   [private 58.56 GB]
+[moe] predictors: temporal (1 parts)   [private 58.56 GB]
+[moe] device-side expert dispatch for decode calls <= 8 tokens   [private 58.57 GB]
+[moe] n-gram table: EngramStore C:\dev\moe-engine\fast\ngram.engram (cache 256 MB)   [private 58.89 GB]
+[moe] MTP drafts: int4 lm_head copy (0.27 GB VRAM; verification stays FP8)   [private 61.57 GB]
+[moe] loaded in 16.8s; dense weights 2.06 GB VRAM   [private 61.57 GB]
+[moe] VRAM used 13.82 / 17.18 GB (device-wide) | process RAM: working set 54.08 GB, private 61.57 GB (pinned experts 33.03 GB) | system RAM available 5.13 / 67.94 GB
+[batch] memory: per sequence: model state 206.9 MB VRAM (DeltaNet+conv state rings x3 = rollback depth 2, hidden history), moe-kv fixed 11.6 MB VRAM, indexer keys 187 B/token VRAM; KV payload 7216 B/token (11 layers, tq5 KV; RAM warm tier, VRAM hot pool shared by all sequences); free VRAM now 3.36 GB, available RAM 5.13 GB (+ KV RAM tier 13.86 GB already allocated)
+[batch] memory: KV tq5 (41984 B/block, configured):  ctx 2K: 0.22 GB VRAM + 0.02 GB RAM per seq -> max B 8 (VRAM 13, RAM 1016, engine cap 8)  ctx 32K: 0.22 GB VRAM + 0.26 GB RAM per seq -> max B 8 (VRAM 13, RAM 63, engine cap 8)  ctx 128K: 0.24 GB VRAM + 1.04 GB RAM per seq -> max B 8 (VRAM 12, RAM 15, engine cap 8)
+[batch] memory: KV fp8 (66560 B/block, for comparison):  ctx 2K: 0.22 GB VRAM + 0.02 GB RAM per seq -> max B 8 (VRAM 13, RAM 663, engine cap 8)  ctx 32K: 0.22 GB VRAM + 0.40 GB RAM per seq -> max B 8 (VRAM 13, RAM 41, engine cap 8)  ctx 128K: 0.24 GB VRAM + 1.59 GB RAM per seq -> max B 8 (VRAM 12, RAM 10, engine cap 8)
+[batch] memory: KV tq4 (33792 B/block, for comparison):  ctx 2K: 0.22 GB VRAM + 0.01 GB RAM per seq -> max B 8 (VRAM 13, RAM 1236, engine cap 8)  ctx 32K: 0.22 GB VRAM + 0.21 GB RAM per seq -> max B 8 (VRAM 13, RAM 77, engine cap 8)  ctx 128K: 0.24 GB VRAM + 0.85 GB RAM per seq -> max B 8 (VRAM 12, RAM 19, engine cap 8)
+[batch] VRAM used 13.82 / 17.18 GB (device-wide) | process RAM: working set 54.08 GB, private 61.57 GB (pinned experts 33.03 GB) | system RAM available 5.13 / 67.94 GB
+[batch] prefix 250538 tokens; per-sequence suffix 1462 tokens (filler + question)
+[moe] KV warm-up 0.02s: 0 blocks NVMe->RAM (0.00 GB), 6770 -> VRAM, 0 still on NVMe   [private 62.59 GB]
+[moe] KV warm-up 0.02s: 0 blocks NVMe->RAM (0.00 GB), 6492 -> VRAM, 0 still on NVMe   [private 64.13 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 64.73 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 65.24 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 65.74 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 66.24 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 66.74 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 67.24 GB]
+[batch]   KV per step (main layers): forwards 80.0, sync selects 0.0, cold loads 0.00 (0.00 MB), promoted blocks 0.0 (0.00 MB), hot evictions 1.2, warm evictions 0.0, spills 0.0, layer steps with promotion refused (quota) 80.0
+[batch] B=8 ctx=252000: 64 steps in 6.13s: per sequence 10.44 tok/s, aggregate 83.49 tok/s (95.82 ms/step); prefill TTFT mean 2.96s, last sequence's first token after 23.65s | cache hit 55.0% (67348 hits / 55206 misses), CPU-miss share 45.0% of experts (100.0% of items), fetched 0, PCIe 1.16 GB/s (13.9 MB/token; prefetch issued 2259 useful 1822), time/token: moe 0.00 ms (cpu wait 5.70, predict 0.00), attn 5.26 ms; device dispatch: 2560 layer calls, 100.0% with CPU misses; service ms/token: poll 5.21, cpu 5.70, bookkeeping 2.55
+[batch]   VRAM used 17.18 / 17.18 GB (device-wide) | process RAM: working set 56.42 GB, private 67.34 GB (pinned experts 33.03 GB) | system RAM available 2.83 / 67.94 GB
+[batch] summary:
+[batch]   B=8 ctx=252000: per-seq 10.44 tok/s, aggregate 83.49 tok/s, 95.82 ms/step
+=== run: PFX=fast\bench_p256k_tq5 --long-concurrency --max-context 262400 --engram-cache-mb 256 --vram-cache-gb 8.5 --kv-seqs 8 --concurrency 8 --max-new 64 --kv-dtype tq5 --kv-idx-tq4 scan --kv-idx-host off --vram-cache-gb 7.0 (prefix fast\bench_p256k_tq5) 下午 09:13:38
+[moe] embed_tokens copied to RAM (1.02 GB)   [private 1.51 GB]
+[moe] KV: max_context 262400, format tq5, hot 12288 blocks, warm 328000 blocks (13.8 GB RAM), idx_fp8 false, idx_rerank true, idx_tq4 2, idx_host false   [private 1.51 GB]
+[moe] expert pack 33.03 GB read in 3.1s (10.73 GB/s), cudaHostRegister 2.2s   [private 50.94 GB]
+[moe] GPU expert cache: 2302 slots (7.24 GB)   [private 58.24 GB]
+[moe] CPU backend (FP8-direct): MoeCpuPoolInfo { n_threads: 8, n_p_threads: 8, n_e_threads: 0, use_vnni: 1, pinned: 0 }   [private 58.24 GB]
+[moe] prefill MoE: grouped FP8 GEMM for calls >= 64 tokens, staging up to 755 MB (sized at first use)   [private 58.24 GB]
+[moe] predictors: temporal (1 parts)   [private 58.24 GB]
+[moe] device-side expert dispatch for decode calls <= 8 tokens   [private 58.25 GB]
+[moe] n-gram table: EngramStore C:\dev\moe-engine\fast\ngram.engram (cache 256 MB)   [private 58.57 GB]
+[moe] MTP drafts: int4 lm_head copy (0.27 GB VRAM; verification stays FP8)   [private 61.25 GB]
+[moe] loaded in 18.9s; dense weights 2.06 GB VRAM   [private 61.25 GB]
+[moe] VRAM used 12.16 / 17.18 GB (device-wide) | process RAM: working set 55.36 GB, private 61.25 GB (pinned experts 33.03 GB) | system RAM available 3.94 / 67.94 GB
+[batch] memory: per sequence: model state 206.9 MB VRAM (DeltaNet+conv state rings x3 = rollback depth 2, hidden history), moe-kv fixed 11.6 MB VRAM, indexer keys 891 B/token VRAM; KV payload 7216 B/token (11 layers, tq5 KV; RAM warm tier, VRAM hot pool shared by all sequences); free VRAM now 5.01 GB, available RAM 3.94 GB (+ KV RAM tier 15.15 GB already allocated)
+[batch] memory: KV tq5 (41984 B/block, configured):  ctx 2K: 0.22 GB VRAM + 0.01 GB RAM per seq -> max B 8 (VRAM 20, RAM 1122, engine cap 8)  ctx 32K: 0.25 GB VRAM + 0.24 GB RAM per seq -> max B 8 (VRAM 18, RAM 70, engine cap 8)  ctx 128K: 0.34 GB VRAM + 0.95 GB RAM per seq -> max B 8 (VRAM 13, RAM 17, engine cap 8)
+[batch] memory: KV fp8 (66560 B/block, for comparison):  ctx 2K: 0.22 GB VRAM + 0.02 GB RAM per seq -> max B 8 (VRAM 20, RAM 708, engine cap 8)  ctx 32K: 0.25 GB VRAM + 0.37 GB RAM per seq -> max B 8 (VRAM 18, RAM 44, engine cap 8)  ctx 128K: 0.34 GB VRAM + 1.50 GB RAM per seq -> max B 8 (VRAM 13, RAM 11, engine cap 8)
+[batch] memory: KV tq4 (33792 B/block, for comparison):  ctx 2K: 0.22 GB VRAM + 0.01 GB RAM per seq -> max B 8 (VRAM 20, RAM 1394, engine cap 8)  ctx 32K: 0.25 GB VRAM + 0.19 GB RAM per seq -> max B 8 (VRAM 18, RAM 87, engine cap 8)  ctx 128K: 0.34 GB VRAM + 0.76 GB RAM per seq -> max B 8 (VRAM 13, RAM 21, engine cap 8)
+[batch] VRAM used 12.16 / 17.18 GB (device-wide) | process RAM: working set 55.36 GB, private 61.25 GB (pinned experts 33.03 GB) | system RAM available 3.94 / 67.94 GB
+[batch] prefix 250538 tokens; per-sequence suffix 1462 tokens (filler + question)
+[moe] KV warm-up 0.02s: 0 blocks NVMe->RAM (0.00 GB), 6770 -> VRAM, 0 still on NVMe   [private 62.28 GB]
+[moe] KV warm-up 0.02s: 0 blocks NVMe->RAM (0.00 GB), 6492 -> VRAM, 0 still on NVMe   [private 63.77 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 64.35 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 64.88 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 65.40 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 65.89 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 66.38 GB]
+[moe] KV warm-up 0.00s: 0 blocks NVMe->RAM (0.00 GB), 0 -> VRAM, 0 still on NVMe   [private 66.91 GB]
+[batch]   KV per step (main layers): forwards 80.0, sync selects 0.0, cold loads 0.00 (0.00 MB), promoted blocks 0.0 (0.00 MB), hot evictions 1.2, warm evictions 0.0, spills 0.0, layer steps with promotion refused (quota) 80.0
+[batch] B=8 ctx=252000: 64 steps in 12.92s: per sequence 4.96 tok/s, aggregate 39.64 tok/s (201.81 ms/step); prefill TTFT mean 2.86s, last sequence's first token after 22.88s | cache hit 39.3% (48472 hits / 74873 misses), CPU-miss share 60.7% of experts (100.0% of items), fetched 0, PCIe 0.28 GB/s (7.1 MB/token; prefetch issued 1162 useful 1061), time/token: moe 0.00 ms (cpu wait 7.77, predict 0.00), attn 14.76 ms; device dispatch: 2560 layer calls, 100.0% with CPU misses; service ms/token: poll 15.51, cpu 7.77, bookkeeping 5.97
+[batch]   VRAM used 17.18 / 17.18 GB (device-wide) | process RAM: working set 55.79 GB, private 67.02 GB (pinned experts 33.03 GB) | system RAM available 3.42 / 67.94 GB
+[batch] summary:
+[batch]   B=8 ctx=252000: per-seq 4.96 tok/s, aggregate 39.64 tok/s, 201.81 ms/step
+=== done 下午 09:14:41

@@ -21,14 +21,17 @@
 //!   --state-ring N (DeltaNet state ring slots, default 5 = spec k <= 3; 3 = less VRAM per sequence, spec k <= 1) --kv-seqs N (size
 //!   the automatic KV RAM tier for N sequences of --max-context) --kv-promote N (RAM->VRAM promotions per layer step;
 //!   0 = zero-copy only) --kv-promote-quota on|off (per-sequence hot-pool quota with many sequences)
-//!   --long-concurrency (preset: tq4 KV + tq4 indexer keys, --state-ring 3, --hot-blocks 12288, --max-context >= 300000;
+//!   --long-concurrency (round 8 quality preset: tq5 KV, exact indexer selection with --kv-idx-tq4 scan --kv-idx-host on,
+//!   --state-ring 3, --hot-blocks 12288, --max-context >= 270000, --kv-ram-gb 12.6, --vram-cache-gb 7.6, engram cache 256 MB;
+//!   --long-concurrency-fast = the round 3 tq4 KV + tq4 indexer-key preset;
 //!   put it before flags it should not override; `moe serve` also sizes the KV RAM tier for --max-batch sequences)
 //!   moe serve --adopt-prefix BASE: every request starts from a saved prefix (prompts must extend it; /v1/completions
 //!   with token ids)
 //!   --batch-mtp on|off (MTP shadow pass in multi-sequence steps; off = faster, batched sequences stop drafting)
 //!   --kv-idx-fp8 auto|on|off (FP8 indexer keys; auto = FP8 beyond 2M)
-//!   --kv-dtype fp8|k8v4|k8v3|k5v4|tq4|k4v3|tq3 (K/V storage: FP8 or TurboQuant K/V bits; default fp8)
+//!   --kv-dtype fp8|k8v4|k8v3|k6v4|tq5|k4v6|k5v4|tq4|k4v3|tq3 (K/V storage: FP8 or TurboQuant K/V bits; default fp8)
 //!   --kv-idx-tq4 off|on|scan (TurboQuant 4-bit indexer keys; scan = bf16 keys + tq4 rerank/shadow scan copy)
+//!   --kv-idx-host on|off (round 8: bf16 indexer keys of decoding sequences in pinned RAM, rerank reads zero-copy)
 //!   --spec-impl fast|m6 (greedy MTP loop with device argmax + measured-cost adaptive k (default), or M6's
 //!   Generation) --draft-rows N (greedy drafts score only the first N vocabulary rows; 0 = all)
 //!   --draft-q4 on|off (default on: greedy MTP drafts use an int4 copy of the FP8 lm_head; verification exact)
@@ -135,17 +138,39 @@ fn parse_engine_flag(o: &mut EngineOptions, a: &str, it: &mut dyn Iterator<Item 
         "--kv-idx-shadow" => o.kv_idx_shadow = v(a)?.parse()?,
         "--kv-dtype" => o.kv_format = v(a)?.parse()?,
         "--long-concurrency" => {
-            // preset for many concurrent long sequences (round 3: 262K x 8 measured 117.8 tok/s aggregate): 4-bit
-            // KV + indexer keys, small state ring (3: spec k <= 1), double hot pool (same VRAM), 300K context
+            // round 8 quality preset for many concurrent long sequences (262K x 8 measured 80-85 tok/s aggregate):
+            // tq5 K/V (half the tq4 distortion, best of the 656 B formats), exact indexer selection (tq4 scan copy +
+            // bf16 rerank) with the bf16 keys of decoding sequences in pinned RAM, small state ring (3: spec k <= 1),
+            // 12288-block hot pool, 270K context; RAM/VRAM sized for 8 x 262K on the 64 GB / 16 GB box
+            o.kv_format = moe_kv::KvFormat::Tq5;
+            o.kv_idx_tq4 = 2;
+            o.kv_idx_host = true;
+            o.state_ring = 3;
+            o.hot_blocks = 12288;
+            o.hot_auto = false;
+            o.max_context = o.max_context.max(270_000);
+            o.kv_promote_quota = true;
+            o.engram_cache_mb = 256;
+            o.kv_ram_gb = 12.6;
+            o.vram_cache_gb = 7.6;
+            o.cache_auto = false;
+        }
+        "--long-concurrency-fast" => {
+            // round 3 preset (262K x 8: 90-92 tok/s aggregate with the round 8 sizes below): tq4 KV + tq4 indexer
+            // keys (selection ~91% equal to bf16 keys); lower quality, ~10% faster than --long-concurrency
             o.kv_format = moe_kv::KvFormat::Tq4;
             o.kv_idx_tq4 = 1;
             o.state_ring = 3;
             o.hot_blocks = 12288;
             o.hot_auto = false;
-            o.max_context = o.max_context.max(300_000);
+            o.max_context = o.max_context.max(270_000);
             o.kv_promote_quota = true;
+            o.engram_cache_mb = 256;
+            o.vram_cache_gb = 7.6;
+            o.cache_auto = false;
         }
         "--kv-idx-tq4" => o.kv_idx_tq4 = parse_kind(&v(a)?, &[("off", 0u8), ("on", 1), ("scan", 2)])?,
+        "--kv-idx-host" => o.kv_idx_host = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--kv-idx-rerank" => o.kv_idx_rerank = parse_kind(&v(a)?, &[("auto", None), ("on", Some(true)), ("off", Some(false))])?,
         "--kv-warm" => o.kv_warm = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--prefill-multi" => o.prefill_multi = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,

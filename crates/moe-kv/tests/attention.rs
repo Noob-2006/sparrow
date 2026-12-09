@@ -23,7 +23,7 @@ fn tol_hf() -> f64 {
     use moe_kv::KvFormat::*;
     match kvf() {
         Fp8 => TOL_HF,
-        K8V4 | K5V4 | Tq4 => 0.2,
+        K8V4 | K6V4 | Tq5 | K4V6 | K5V4 | Tq4 => 0.2,
         K8V3 | K4V3 | Tq3 => 0.35,
     }
 }
@@ -335,4 +335,24 @@ fn mma_attention_matches_scalar_k5v4() {
 #[test]
 fn mma_attention_matches_scalar_k8v3() {
     with_fmt(moe_kv::KvFormat::K8V3, mma_vs_scalar);
+}
+#[test]
+fn short_vs_reference_k6v4() {
+    with_fmt(moe_kv::KvFormat::K6V4, || short_vs_reference(false, true));
+}
+#[test]
+fn mma_attention_matches_scalar_k6v4() {
+    with_fmt(moe_kv::KvFormat::K6V4, mma_vs_scalar);
+}
+#[test]
+fn short_vs_reference_tq5() {
+    with_fmt(moe_kv::KvFormat::Tq5, || short_vs_reference(false, false));
+}
+#[test]
+fn short_vs_reference_k4v6() {
+    with_fmt(moe_kv::KvFormat::K4V6, || short_vs_reference(false, false));
+}
+#[test]
+fn mma_attention_matches_scalar_k4v6() {
+    with_fmt(moe_kv::KvFormat::K4V6, mma_vs_scalar);
 }

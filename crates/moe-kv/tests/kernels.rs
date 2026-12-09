@@ -58,7 +58,7 @@ fn linear_fp8_and_bf16() {
 /// TurboQuant encoder kernel (WHT + sign flips + Lloyd-Max codebook + proj gain) vs the CPU emulation: bit-exact.
 #[test]
 fn tq_encode_bit_exact() {
-    for &(dim, bits, salt) in &[(256usize, 3u32, moe_kv::tq::SALT_KV), (256, 4, moe_kv::tq::SALT_KV), (256, 5, moe_kv::tq::SALT_KV), (128, 4, moe_kv::tq::SALT_IDX)] {
+    for &(dim, bits, salt) in &[(256usize, 3u32, moe_kv::tq::SALT_KV), (256, 4, moe_kv::tq::SALT_KV), (256, 5, moe_kv::tq::SALT_KV), (256, 6, moe_kv::tq::SALT_KV), (128, 4, moe_kv::tq::SALT_IDX)] {
         let n = 777;
         let mut rng = Rng::new(dim as u64 * 7 + bits as u64);
         let mut x: Vec<f32> = (0..n * dim)

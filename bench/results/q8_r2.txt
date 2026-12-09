@@ -1,0 +1,35 @@
+﻿=== fp8@r8 free 下午 08:41:22
+[moe] VRAM auto: target 16.30 GB, in use 4.41 GB, reserved for the model 2.75 GB -> expert cache 9.14 GB   [private 40.58 GB]
+[moe] VRAM used 15.92 / 17.18 GB (device-wide) | process RAM: working set 42.92 GB, private 53.43 GB (pinned experts 33.03 GB) | system RAM available 16.26 / 67.94 GB
+[moe] decode 145 tok in 6.63s (21.88 tok/s) | cache hit 0.0% (0 hits / 46400 misses), CPU-miss share 100.0% of experts (100.0% of items), fetched 0, PCIe 0.00 GB/s (0.0 MB/token; prefetch issued 0 useful 0), time/token: moe 0.00 ms (cpu wait 23.41, predict 0.00), attn 0.28 ms; device dispatch: 5800 layer calls, 100.0% with CPU misses; service ms/token: poll 10.44, cpu 23.41, bookkeeping 0.04
+[moe] VRAM used 16.09 / 17.18 GB (device-wide) | process RAM: working set 42.96 GB, private 53.86 GB (pinned experts 33.03 GB) | system RAM available 14.45 / 67.94 GB
+needles 16/16 | Lisbon: 4714 Osaka: 7068 Nairobi: 7150 Tallinn: 4164 Quito: 3069 Hanoi: 1717 Perth: 2395 Tunis: 4430 Kobe: 7565 Medan: 8522 Split: 8985 Aarhus: 8424 Cusco: 5054 Bergen: 9296 Leeds: 1496 Zagreb: 3242
+rows 201: argmax agreement 201/201, max |dlogit| 0.0000, rel L2 mean 0.0000 worst 0.0000, KL mean 0.00000 worst 0.00000 nats; generated tokens identical for the first 200 of 200/200
+=== tq5 save prefix 下午 08:42:18
+[moe] prefix prefill 250801 tok in 127.0s (1974.2 tok/s) | cache hit 28.1% (86508 hits / 221000 misses), CPU-miss share 0.0% of experts (0.0% of items), fetched 0, PCIe 0.07 GB/s (0.0 MB/token; prefetch issued 3020 useful 3012), time/token: moe 0.00 ms (cpu wait 0.00, predict 0.00), attn 0.21 ms; prefill MoE experts: 86508 resident / 216659 pre-staged (3198 wasted) / 4341 on demand, 706.00 GB H2D
+[moe] prefix persisted to C:\dev\moe-engine\fast\qn_tq5.* in 1.6s
+=== tq5 free 下午 08:44:48
+[moe] VRAM auto: target 16.30 GB, in use 3.36 GB, reserved for the model 2.75 GB -> expert cache 10.18 GB   [private 38.53 GB]
+[moe] VRAM used 15.91 / 17.18 GB (device-wide) | process RAM: working set 41.90 GB, private 52.47 GB (pinned experts 33.03 GB) | system RAM available 17.41 / 67.94 GB
+[moe] decode 145 tok in 4.43s (32.75 tok/s) | cache hit 0.0% (0 hits / 46400 misses), CPU-miss share 100.0% of experts (100.0% of items), fetched 0, PCIe 0.00 GB/s (0.0 MB/token; prefetch issued 0 useful 0), time/token: moe 0.00 ms (cpu wait 16.60, predict 0.00), attn 1.70 ms; device dispatch: 5800 layer calls, 100.0% with CPU misses; service ms/token: poll 10.65, cpu 16.60, bookkeeping 0.03
+[moe] VRAM used 16.10 / 17.18 GB (device-wide) | process RAM: working set 41.95 GB, private 52.90 GB (pinned experts 33.03 GB) | system RAM available 17.35 / 67.94 GB
+needles 16/16 | Lisbon: 4714 Osaka: 7068 Nairobi: 7150 Quito: 3069 Tallinn: 4164 Hanoi: 1717 Perth: 2395 Tunis: 4430 Kobe: 7565 Medan: 8522 Leeds: 1496 Cusco: 5054 Bergen: 9296 Zagreb: 3242 Split: 8985 Aarhus: 8424
+rows 201: argmax agreement 191/201, max |dlogit| 12.4164, rel L2 mean 0.1487 worst 0.7960, KL mean 0.03489 worst 2.06156 nats; generated tokens identical for the first 28 of 200/200
+=== k6v4 save prefix 下午 08:45:38
+[moe] prefix prefill 250801 tok in 126.7s (1978.9 tok/s) | cache hit 28.1% (86484 hits / 221016 misses), CPU-miss share 0.0% of experts (0.0% of items), fetched 0, PCIe 0.07 GB/s (0.0 MB/token; prefetch issued 3020 useful 3012), time/token: moe 0.00 ms (cpu wait 0.00, predict 0.00), attn 0.21 ms; prefill MoE experts: 86484 resident / 216617 pre-staged (3266 wasted) / 4399 on demand, 706.27 GB H2D
+[moe] prefix persisted to C:\dev\moe-engine\fast\qn_k6v4.* in 1.7s
+=== k6v4 free 下午 08:48:05
+[moe] VRAM auto: target 16.30 GB, in use 3.36 GB, reserved for the model 2.75 GB -> expert cache 10.18 GB   [private 38.53 GB]
+[moe] VRAM used 15.91 / 17.18 GB (device-wide) | process RAM: working set 41.90 GB, private 52.48 GB (pinned experts 33.03 GB) | system RAM available 17.37 / 67.94 GB
+[moe] decode 135 tok in 4.15s (32.55 tok/s) | cache hit 0.0% (0 hits / 43200 misses), CPU-miss share 100.0% of experts (100.0% of items), fetched 0, PCIe 0.00 GB/s (0.0 MB/token; prefetch issued 0 useful 0), time/token: moe 0.00 ms (cpu wait 16.70, predict 0.00), attn 1.76 ms; device dispatch: 5400 layer calls, 100.0% with CPU misses; service ms/token: poll 10.71, cpu 16.70, bookkeeping 0.03
+[moe] VRAM used 16.09 / 17.18 GB (device-wide) | process RAM: working set 41.95 GB, private 52.90 GB (pinned experts 33.03 GB) | system RAM available 17.30 / 67.94 GB
+needles 15/16 | Lisbon: 4714 Osaka: 7068 Nairobi: 7150 Tallinn: 4164 Quito: 3069 Hanoi: 1717 Perth: 2395 Tunis: 4430 Bergen: 9296 Kobe: 7565 Leeds: 1496 Cusco: 5054 Medan: 8522 Split: 8985 Aarhus: 8424
+rows 201: argmax agreement 195/201, max |dlogit| 8.6945, rel L2 mean 0.1522 worst 0.6036, KL mean 0.03499 worst 1.87911 nats; generated tokens identical for the first 74 of 200/200
+=== tq5@sh free 下午 08:48:55
+[moe] VRAM auto: target 16.30 GB, in use 3.36 GB, reserved for the model 2.75 GB -> expert cache 10.18 GB   [private 38.53 GB]
+[moe] VRAM used 15.91 / 17.18 GB (device-wide) | process RAM: working set 41.90 GB, private 52.45 GB (pinned experts 33.03 GB) | system RAM available 17.36 / 67.94 GB
+[moe] decode 145 tok in 4.50s (32.25 tok/s) | cache hit 0.0% (0 hits / 46400 misses), CPU-miss share 100.0% of experts (100.0% of items), fetched 0, PCIe 0.00 GB/s (0.0 MB/token; prefetch issued 0 useful 0), time/token: moe 0.00 ms (cpu wait 16.75, predict 0.00), attn 1.90 ms; device dispatch: 5800 layer calls, 100.0% with CPU misses; service ms/token: poll 10.97, cpu 16.75, bookkeeping 0.03
+[moe] VRAM used 16.08 / 17.18 GB (device-wide) | process RAM: working set 41.95 GB, private 52.87 GB (pinned experts 33.03 GB) | system RAM available 17.30 / 67.94 GB
+needles 16/16 | Lisbon: 4714 Osaka: 7068 Nairobi: 7150 Quito: 3069 Tallinn: 4164 Hanoi: 1717 Perth: 2395 Tunis: 4430 Kobe: 7565 Medan: 8522 Leeds: 1496 Cusco: 5054 Bergen: 9296 Split: 8985 Aarhus: 8424 Zagreb: 3242
+rows 201: argmax agreement 193/201, max |dlogit| 10.1880, rel L2 mean 0.1487 worst 0.6652, KL mean 0.02262 worst 0.37674 nats; generated tokens identical for the first 28 of 200/200
+=== done 下午 08:49:45

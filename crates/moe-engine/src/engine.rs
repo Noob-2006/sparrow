@@ -104,6 +104,8 @@ pub struct EngineOptions {
     /// indexer keys: 0 = per kv_idx_fp8 (bf16 / FP8), 1 = TurboQuant 4-bit keys (68 B/group), 2 = bf16 keys with a
     /// TurboQuant 4-bit scan copy for rerank / shadow (instead of the FP8 copy)
     pub kv_idx_tq4: u8,
+    /// round 8: bf16 indexer keys of decoding sequences in pinned RAM (rerank zero-copy; same selection)
+    pub kv_idx_host: bool,
     pub hot_blocks: usize,
     /// round 4: size `hot_blocks` from max_context (the whole KV in VRAM when it fits) instead of `hot_blocks`
     pub hot_auto: bool,
@@ -193,6 +195,7 @@ impl Default for EngineOptions {
             kv_idx_rerank: None,
             kv_format: moe_kv::KvFormat::Fp8,
             kv_idx_tq4: 0,
+            kv_idx_host: false,
             hot_blocks: 6144,
             hot_auto: true,
             cache_auto: true,
@@ -381,11 +384,12 @@ impl MoeEngine {
                     kv_format: o.kv_format,
                     idx_tq4: o.kv_idx_tq4 == 1,
                     idx_copy_tq4: o.kv_idx_tq4 == 2,
+                    idx_host: o.kv_idx_host,
                     promote_per_step: o.kv_promote.unwrap_or(moe_kv::KvOptions::default().promote_per_step),
                     promote_quota: o.kv_promote_quota,
                     ..Default::default()
                 };
-                note(&mut log, v, format!("KV: max_context {}, format {}, hot {} blocks, warm {} blocks ({:.1} GB RAM), idx_fp8 {}, idx_rerank {}, idx_tq4 {}", kv.max_context, kv.kv_format, kv.hot_blocks, kv.warm_blocks, (kv.warm_blocks * warm_bytes) as f64 / 1e9, kv.idx_fp8, kv.idx_rerank && !kv.idx_fp8, o.kv_idx_tq4));
+                note(&mut log, v, format!("KV: max_context {}, format {}, hot {} blocks, warm {} blocks ({:.1} GB RAM), idx_fp8 {}, idx_rerank {}, idx_tq4 {}, idx_host {}", kv.max_context, kv.kv_format, kv.hot_blocks, kv.warm_blocks, (kv.warm_blocks * warm_bytes) as f64 / 1e9, kv.idx_fp8, kv.idx_rerank && !kv.idx_fp8, o.kv_idx_tq4, kv.idx_host));
                 let main = moe_kv::SparseAttention::new(ws.as_ref(), &layers, kv.clone()).context("SparseAttention (main layers)")?;
                 let mtp = if o.mtp {
                     // one layer: a tenth of the hot pool, the warm tier sized like one main layer's share

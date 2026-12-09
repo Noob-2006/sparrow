@@ -72,6 +72,9 @@ pub fn memory_plan(eng: &MoeEngine) -> Vec<String> {
         2 => (256.0 + 68.0) / 4.0,
         _ => (if idx_fp8 { 132.0 } else { 256.0 } + if rerank { 132.0 } else { 0.0 }) / 4.0,
     };
+    // round 8 --kv-idx-host: bf16 keys of decoding sequences in pinned RAM
+    let idx_ram_tok = if eng.opts.kv_idx_host && !idx_fp8 && rerank && eng.opts.kv_idx_tq4 != 1 { 256.0 / 4.0 } else { 0.0 };
+    let idx_tok = idx_tok - idx_ram_tok;
     // fixed per sequence and layer in moe-kv: raw-key ring (4096 x 128 bf16) + block table + selection
     let kv_fixed = layers * (moe_kv::attn::RING * 256 + 1024 * 8 + (moe_kv::attn::SELW + 1) * 4);
     let (free, _) = moe_api::cuda::mem_info().unwrap_or((0, 0));
@@ -117,7 +120,7 @@ pub fn memory_plan(eng: &MoeEngine) -> Vec<String> {
         let mut row = format!("{name}:");
         for ctx in [2048usize, 32768, 131072] {
             let vram_seq = state as f64 + kv_fixed as f64 + idx_tok * layers as f64 * ctx as f64;
-            let ram_seq = payload * ctx as f64;
+            let ram_seq = (payload + idx_ram_tok * layers as f64) * ctx as f64;
             let bv = (vram_room / vram_seq) as usize;
             let br = (ram_room / ram_seq) as usize;
             row.push_str(&format!(

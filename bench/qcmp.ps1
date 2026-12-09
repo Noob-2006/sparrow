@@ -7,10 +7,11 @@ Set-Location C:\dev\moe-engine
 $lock = 'C:\dev\moe-engine\.locks\big.lock'
 "LEAD qcmp $(Get-Date -Format o)" | Set-Content $lock
 $r = 'C:\dev\moe-engine\bench\results'
-$exe = '.\target\c\release\moe.exe'
+$exe = if ($env:EXE) { $env:EXE } else { '.\target\c\release\moe.exe' }
 $c = @('--max-context', '262144', '--effort', 'off', '--prompt-file', 'bench\pneedle.txt', '--predictors', 'none', '--mtp', 'off')
 $truth = Get-Content "$r\needles_truth.txt"
 $ref = $null
+if ($env:QREF) { $ref = $env:QREF }  # reuse an existing qn_ref (later sessions)
 foreach ($cfg in $Cfgs) {
     $name, $fl = $cfg -split '\|', 2
     $all = $fl -split ' ' | ? { $_ }
