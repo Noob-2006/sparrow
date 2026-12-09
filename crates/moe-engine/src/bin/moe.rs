@@ -5,7 +5,7 @@
 //!   moe compare A B                                   compare two --dump outputs (logits / tokens)
 //!
 //! engine flags: --model DIR --attn dense|sparse --moe naive|hybrid --ngram mmap|nvme --store pinned|checkpoint
-//!   --mtp on|off --vram-cache-gb N (default: auto, fills VRAM to --vram-target-gb) --predictors none|temporal|cross|all --cpu-threads P[,E] --fetch-min-tokens N
+//!   --mtp on|off --vram-cache-gb N (default: auto, fills VRAM to --vram-target-gb) --predictors none|temporal|cross|all --cpu-threads P[,E] --cpu-p-only on|off --fetch-min-tokens N
 //!   --max-context N --hot-blocks N --warm-blocks N --chunk N --slots N --bf16 --trace FILE --baseline --quiet
 //! run flags: --max-new N --raw --effort off|low|high|xhigh --spec K (MTP speculative decoding, k<=3; 0 = off)
 //!   --temperature T --prompt-file F --prompt-ids 1,2 --dump PATH --force PATH.json --bench-prefill 2048,32768
@@ -119,6 +119,7 @@ fn parse_engine_flag(o: &mut EngineOptions, a: &str, it: &mut dyn Iterator<Item 
                 o.cpu_e_threads = e.parse()?;
             }
         }
+        "--cpu-p-only" => o.cpu_p_only = parse_kind(&v(a)?, &[("on", true), ("off", false)])?,
         "--cpu-spin-us" => o.cpu_spin_us = v(a)?.parse()?,
         "--defer" => o.deferral = true,
         "--fast-moe" => o.fast_moe_tokens = v(a)?.parse()?,

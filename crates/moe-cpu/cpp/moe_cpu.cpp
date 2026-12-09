@@ -593,6 +593,37 @@ static void task_noop(Pool* p, int) {
 
 struct MoeCpuPool : Pool {};
 
+// Round 6: restrict the whole process (every thread, present and future) to the logical processors of the
+// performance cores (highest efficiency class) of processor group 0. Returns the number of logical processors
+// kept, 0 when the CPU is not hybrid / nothing changed, -1 on failure.
+extern "C" int32_t moe_cpu_restrict_to_pcores() {
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    std::vector<uint8_t> buf(len);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data()), &len)) return -1;
+    BYTE top = 0, low = 255;
+    for (DWORD off = 0; off < len;) {
+        auto* e = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        if (e->Relationship == RelationProcessorCore) {
+            top = e->Processor.EfficiencyClass > top ? e->Processor.EfficiencyClass : top;
+            low = e->Processor.EfficiencyClass < low ? e->Processor.EfficiencyClass : low;
+        }
+        off += e->Size;
+    }
+    if (top == low) return 0;
+    KAFFINITY m = 0;
+    for (DWORD off = 0; off < len;) {
+        auto* e = reinterpret_cast<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        if (e->Relationship == RelationProcessorCore && e->Processor.EfficiencyClass == top && e->Processor.GroupCount >= 1 &&
+            e->Processor.GroupMask[0].Group == 0)
+            m |= e->Processor.GroupMask[0].Mask;
+        off += e->Size;
+    }
+    if (!m) return 0;
+    if (!SetProcessAffinityMask(GetCurrentProcess(), (DWORD_PTR)m)) return -1;
+    return (int32_t)__popcnt64(m);
+}
+
 extern "C" void moe_cpu_get_info(MoeCpuInfo* info) {
     int avx2, vnni, nl = 0;
     detect_isa(&avx2, &vnni);

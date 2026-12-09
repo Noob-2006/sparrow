@@ -57,6 +57,7 @@ pub enum MoeCpuPool {}
 
 unsafe extern "C" {
     pub fn moe_cpu_get_info(info: *mut MoeCpuInfo);
+    pub fn moe_cpu_restrict_to_pcores() -> i32;
     pub fn moe_cpu_pool_create(n_p: i32, n_e: i32, spin_us: i32, force_avx2: i32, pin: i32) -> *mut MoeCpuPool;
     pub fn moe_cpu_pool_destroy(p: *mut MoeCpuPool);
     pub fn moe_cpu_pool_get_info(p: *const MoeCpuPool, info: *mut MoeCpuPoolInfo);

@@ -56,6 +56,12 @@ pub struct EngineOptions {
     pub predictors: String,
     pub cpu_p_threads: i32,
     pub cpu_e_threads: i32,
+    /// round 6: keep the whole process on the performance cores (no E-core use at all; ignored when
+    /// cpu_e_threads != 0). The expert pool then leaves 2 P-cores to the host / dispatch threads (the 265K's
+    /// P-cores have no SMT: 8 spinning pool threads on 8 P-cores starve the CUDA host thread, ~1.4 tok/s).
+    /// `--cpu-p-only on|off`, default off (the pool uses the 8 P-cores either way; off lets the OS put the host
+    /// threads anywhere: 256K 72.4 vs 67-70 tok/s with on).
+    pub cpu_p_only: bool,
     pub cpu_spin_us: i32,
     /// run CPU expert jobs with <= this many tokens inline on the calling thread (0 = always via M2's dispatcher)
     pub cpu_inline_tokens: usize,
@@ -167,6 +173,7 @@ impl Default for EngineOptions {
             predictors: "temporal".into(),
             cpu_p_threads: -1,
             cpu_e_threads: 0,
+            cpu_p_only: false,
             cpu_spin_us: 20000,
             cpu_inline_tokens: 0,
             deferral: false,
@@ -440,8 +447,17 @@ impl MoeEngine {
                 let slots = cc.capacity_slots;
                 let cache = SharedCache::new(GpuExpertCache::new(store.clone(), cc)?);
                 note(&mut log, v, format!("GPU expert cache: {slots} slots ({:.2} GB)", (slots * layout.total) as f64 / 1e9));
+                if o.cpu_p_only && o.cpu_e_threads == 0 {
+                    let n = unsafe { moe_cpu::ffi::moe_cpu_restrict_to_pcores() };
+                    if n > 0 {
+                        note(&mut log, v, format!("process restricted to the {n} logical processors of the P-cores"));
+                    }
+                }
                 let n_p = crate::report::p_cores().len() as i32;
-                let p_threads = if o.pin_main && n_p > 1 && (o.cpu_p_threads < 0 || o.cpu_p_threads >= n_p) { n_p - 1 } else { o.cpu_p_threads };
+                let p_only = o.cpu_p_only && o.cpu_e_threads == 0 && n_p > 2;
+                let p_threads = if p_only && (o.cpu_p_threads < 0 || o.cpu_p_threads > n_p - 2) {
+                    n_p - 2
+                } else if o.pin_main && n_p > 1 && (o.cpu_p_threads < 0 || o.cpu_p_threads >= n_p) { n_p - 1 } else { o.cpu_p_threads };
                 let cpu = Arc::new(CpuBackend::new(CpuWeights::Fp8(store.clone()), &CpuBackendConfig { p_threads, e_threads: o.cpu_e_threads, spin_us: o.cpu_spin_us, pin: o.cpu_pin, ..Default::default() })?);
                 let info = cpu.pool_info();
                 note(&mut log, v, format!("CPU backend (FP8-direct): {info:?}"));
